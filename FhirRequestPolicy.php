@@ -122,7 +122,8 @@ class FhirRequestPolicy
     /**
      * A redirect's Location made absolute against the URL that was requested: an absolute URL is
      * returned as is, '//host/path' takes the request's scheme, '/path' its origin, and any other
-     * relative reference its directory. Null if the request URL can't be parsed.
+     * '?query' or '#fragment' its path, and any other relative reference its directory (dot
+     * segments are left as they are). Null if the request URL can't be parsed.
      */
     public static function resolveLocation(string $location, string $requestUrl): ?string
     {
@@ -141,6 +142,9 @@ class FhirRequestPolicy
             return $origin . $location;
         }
         $path = $base['path'] ?? '/';
+        if ($location === '' || $location[0] === '?' || $location[0] === '#') {
+            return $origin . $path . $location;
+        }
         return $origin . substr($path, 0, (int) strrpos($path, '/') + 1) . $location;
     }
 
