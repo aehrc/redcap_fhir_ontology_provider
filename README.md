@@ -64,6 +64,16 @@ With redirects followed, a POST keeps its method and body across a 301 or 302 (a
 after a 303, as HTTP defines.
 - ***Settings errors show URLs as they are***
 REDCap shows the settings check's errors as plain text, so a URL's `&` no longer reads `&amp;`.
+- ***A token the server stops accepting is replaced***
+The OAuth2 access token is kept for the session until shortly before it expires. If the terminology server refuses
+it before then (HTTP 401: the token was revoked, or the server rotated its signing key or restarted), the module
+now drops it, fetches a new one and sends the lookup once more, instead of failing every lookup until the token
+expires. A 403, or a 401 to a token just fetched, isn't retried: a new token wouldn't help.
+- ***A token endpoint that hangs opens the circuit breaker***
+A token request that runs out of time now counts as a failure for the circuit breaker, as a terminology server that
+doesn't answer does, so lookups stop waiting on it; a token that is refused at once still doesn't count. And the
+`file_get_contents` fallback now keeps the body of a refused answer, so the settings check shows the token endpoint's
+OAuth2 error on that path too.
 
 ### Redirects are no longer followed by default
 

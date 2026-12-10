@@ -38,6 +38,17 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
         /** curl_getinfo(CURLINFO_HTTP_CONNECTCODE): a proxy's answer to an https CONNECT. */
         public static int $connectCode = 0;
 
+        /**
+         * Answers for the next requests, in order, each [body, http_code]: a request takes the
+         * first, and the static $response/$httpCode report it. Empty = always $response/$httpCode.
+         *
+         * @var list<array{0: string|false, 1: int}>
+         */
+        public static array $queue = [];
+
+        /** Seconds curl_exec() takes, for the circuit breaker's slow-failure rule. */
+        public static float $delay = 0.0;
+
         public static function reset(): void
         {
             self::$calls = [];
@@ -47,6 +58,8 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
             self::$redirectCount = 0;
             self::$errno = 0;
             self::$connectCode = 0;
+            self::$queue = [];
+            self::$delay = 0.0;
         }
     }
 
@@ -85,6 +98,12 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
     {
         $isPost = array_key_exists(CURLOPT_POSTFIELDS, $handle->options);
         recordCall($handle, $isPost);
+        if (FakeHttpTransport::$queue !== []) {
+            [FakeHttpTransport::$response, FakeHttpTransport::$httpCode] = array_shift(FakeHttpTransport::$queue);
+        }
+        if (FakeHttpTransport::$delay > 0) {
+            usleep((int) (FakeHttpTransport::$delay * 1000000));
+        }
         return FakeHttpTransport::$response;
     }
 
