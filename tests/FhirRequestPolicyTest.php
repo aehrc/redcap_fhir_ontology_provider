@@ -374,11 +374,62 @@ final class FhirRequestPolicyTest extends TestCase
 
     public function testIsRedirectResponse(): void
     {
-        foreach (['HTTP/1.1 302 Found', 'HTTP/1.0 301 Moved Permanently', 'HTTP/2 307'] as $status) {
+        foreach (['HTTP/1.1 302 Found', 'HTTP/1.0 301 Moved Permanently', 'HTTP/2 307', 'HTTP/1.1 300 Multiple Choices'] as $status) {
             $this->assertTrue(FhirRequestPolicy::isRedirectResponse([$status, 'Location: https://elsewhere.test/']), $status);
         }
-        foreach ([['HTTP/1.1 200 OK'], ['HTTP/1.1 404 Not Found'], ['HTTP/1.1 3000 Odd'], [], ['Location: x']] as $headers) {
+        foreach ([['HTTP/1.1 200 OK'], ['HTTP/1.1 404 Not Found'], ['HTTP/1.1 3000 Odd'], [], ['Location: x'],
+                  ['HTTP/1.1 304 Not Modified']] as $headers) {
             $this->assertFalse(FhirRequestPolicy::isRedirectResponse($headers), var_export($headers, true));
         }
+    }
+
+    public function testIsRedirectStatusIsAny3xxBut304(): void
+    {
+        foreach ([300, 301, 302, 303, 305, 307, '308', 399] as $status) {
+            $this->assertTrue(FhirRequestPolicy::isRedirectStatus($status), (string) $status);
+        }
+        foreach ([200, 299, 304, 400, 0, null, ''] as $status) {
+            $this->assertFalse(FhirRequestPolicy::isRedirectStatus($status), var_export($status, true));
+        }
+    }
+
+    public function testRedirectLocation(): void
+    {
+        $this->assertSame('https://elsewhere.test/fhir/metadata',
+            FhirRequestPolicy::redirectLocation(['HTTP/1.1 301 Moved', 'location:  https://elsewhere.test/fhir/metadata ']));
+        $this->assertSame('/second', FhirRequestPolicy::redirectLocation(['HTTP/1.1 302 Found', 'Location: /first', 'LOCATION: /second']));
+        $this->assertNull(FhirRequestPolicy::redirectLocation(['HTTP/1.1 302 Found', 'Content-Type: text/html']));
+        $this->assertNull(FhirRequestPolicy::redirectLocation(['HTTP/1.1 302 Found', 'Location:']));
+        $this->assertNull(FhirRequestPolicy::redirectLocation([]));
+    }
+
+    public function testIsTickedIsStrict(): void
+    {
+        foreach ([true, 1, '1', 'true'] as $value) {
+            $this->assertTrue(FhirRequestPolicy::isTicked($value), var_export($value, true));
+        }
+        foreach ([false, null, 0, '0', '', 'false', 'yes', [true]] as $value) {
+            $this->assertFalse(FhirRequestPolicy::isTicked($value), var_export($value, true));
+        }
+    }
+
+    public function testResolveLocation(): void
+    {
+        $from = 'http://ts.example.test:8080/fhir/metadata?x=1';
+        $this->assertSame('https://other.test/a', FhirRequestPolicy::resolveLocation('https://other.test/a', $from));
+        $this->assertSame('http://cdn.test/a', FhirRequestPolicy::resolveLocation('//cdn.test/a', $from));
+        $this->assertSame('http://ts.example.test:8080/r4/metadata', FhirRequestPolicy::resolveLocation('/r4/metadata', $from));
+        $this->assertSame('http://ts.example.test:8080/fhir/other', FhirRequestPolicy::resolveLocation('other', $from));
+        $this->assertSame('http://ts.example.test:8080/fhir/metadata?y=2', FhirRequestPolicy::resolveLocation('?y=2', $from));
+        $this->assertSame('http://ts.example.test:8080/fhir/metadata?x=1#f', FhirRequestPolicy::resolveLocation('#f', $from));
+        $this->assertSame('http://ts.example.test:8080/fhir/metadata?x=1', FhirRequestPolicy::resolveLocation('', $from));
+        $this->assertSame('https://h.test/p#f', FhirRequestPolicy::resolveLocation('#f', 'https://h.test/p'));
+        $this->assertNull(FhirRequestPolicy::resolveLocation('/r4', 'not a url'));
+    }
+
+    public function testWithoutQuery(): void
+    {
+        $this->assertSame('https://ts.test/fhir/metadata', FhirRequestPolicy::withoutQuery('https://ts.test/fhir/metadata?_format=json#x'));
+        $this->assertSame('https://ts.test/fhir', FhirRequestPolicy::withoutQuery('https://ts.test/fhir'));
     }
 }

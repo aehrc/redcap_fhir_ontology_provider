@@ -23,10 +23,18 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
         /** @var string|false */
         public static $response = false;
 
+        /** The status curl_getinfo() reports - set a 3xx to simulate a redirect. */
+        public static int $httpCode = 200;
+
+        /** curl_getinfo()'s redirect_url: where an unfollowed redirect pointed. */
+        public static string $redirectUrl = '';
+
         public static function reset(): void
         {
             self::$calls = [];
             self::$response = false;
+            self::$httpCode = 200;
+            self::$redirectUrl = '';
         }
     }
 
@@ -70,12 +78,12 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
 
     function curl_getinfo($handle, $opt = null)
     {
-        // Always reports success (200) - production code's own 404/407/5xx
-        // branching mirrors REDCap core's http_get()/http_post(), it isn't this
-        // module's logic to test. Set FakeHttpTransport::$response = false to
-        // simulate a failed call instead (matches the old http_get()/http_post()
-        // fakes' behavior exactly, so no other test needed to change for this).
-        return ['http_code' => 200];
+        // Reports success (200) unless a test sets FakeHttpTransport::$httpCode
+        // (e.g. a 3xx with $redirectUrl, for the redirect setting). Set
+        // FakeHttpTransport::$response = false to simulate a failed call instead
+        // (matches the old http_get()/http_post() fakes' behavior exactly, so no
+        // other test needed to change for this).
+        return ['http_code' => FakeHttpTransport::$httpCode, 'redirect_url' => FakeHttpTransport::$redirectUrl];
     }
 
     function curl_close($handle)
@@ -96,6 +104,10 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
             'total_timeout' => $handle->options[CURLOPT_TIMEOUT] ?? null,
             'headers' => $handle->options[CURLOPT_HTTPHEADER] ?? [],
             'params' => $handle->options[CURLOPT_POSTFIELDS] ?? null,
+            'follow_location' => $handle->options[CURLOPT_FOLLOWLOCATION] ?? null,
+            'max_redirs' => $handle->options[CURLOPT_MAXREDIRS] ?? null,
+            'post_redir' => $handle->options[CURLOPT_POSTREDIR] ?? null,
+            'redir_protocols' => $handle->options[defined('CURLOPT_REDIR_PROTOCOLS_STR') ? CURLOPT_REDIR_PROTOCOLS_STR : CURLOPT_REDIR_PROTOCOLS] ?? null,
         ];
     }
 }
