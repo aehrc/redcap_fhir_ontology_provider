@@ -45,8 +45,9 @@ certificate, receive the client secret and Bearer tokens, and answer lookups wit
 
 - ***Any HTTP status of 400 or above is now a failure***
 Before, only 404, 407 and 5xx were, so a 401 from `/metadata` passed the settings check, and a 400/401/403 answer
-to a lookup was read as a result (an empty one). Now the settings check names the status, and the Online Designer
-says the server refused the request.
+to a lookup was read as a result (an empty one). Now the settings check names the status. In the Online Designer, a
+401, 403 or 407 says an administrator needs to check the settings; any other status says the server could not answer
+the request.
 - ***No lookup without the token it needs***
 With OAuth2 Client Credentials configured, a lookup used to be sent without a token when none could be obtained.
 Now it isn't sent, and the Online Designer says an access token couldn't be obtained.

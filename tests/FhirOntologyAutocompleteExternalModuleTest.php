@@ -1728,4 +1728,18 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         $this->assertStringContainsString('redirected the request', $errors);
         $this->assertStringNotContainsString('HTTP 401', $errors);
     }
+
+    public function testAnOnlineDesignerLookupTheServerCouldNotAnswerDoesNotSendTheUserToAnAdmin(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$response = '{"resourceType":"OperationOutcome"}';
+        foreach ([404, 422] as $status) {
+            FakeHttpTransport::$httpCode = $status;
+            $result = $this->module->redcap_module_ajax('get-valueset-info', ['valueSet' => 'http://example.test/vs'], null);
+            $this->assertSame("The terminology server could not answer the request (HTTP $status).", $result['error']);
+        }
+        FakeHttpTransport::$httpCode = 407;
+        $result = $this->module->redcap_module_ajax('get-valueset-info', ['valueSet' => 'http://example.test/vs'], null);
+        $this->assertStringContainsString('An administrator needs to check', $result['error']);
+    }
 }

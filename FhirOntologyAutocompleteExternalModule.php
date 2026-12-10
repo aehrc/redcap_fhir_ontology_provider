@@ -328,9 +328,14 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
         if ($this->lastTlsFailure) {
             return self::TLS_FAILURE_MESSAGE;
         }
-        if ($this->lastHttpStatus !== null) {
+        if (in_array($this->lastHttpStatus, [401, 403, 407], true)) {
+            // (credentials or a proxy: only an administrator can fix those)
             return 'The terminology server refused the request (HTTP ' . $this->lastHttpStatus . '). An administrator needs to'
                 . ' check the module settings.';
+        }
+        if ($this->lastHttpStatus !== null) {
+            // (the server's answer about this request, e.g. 404 for a value set it doesn't have)
+            return 'The terminology server could not answer the request (HTTP ' . $this->lastHttpStatus . ').';
         }
         if ($this->lastRefusedRedirect !== null || $this->lastRedirectIncomplete) {
             return self::REFUSED_REDIRECT_MESSAGE;
