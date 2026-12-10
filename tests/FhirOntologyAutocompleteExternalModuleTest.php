@@ -1991,8 +1991,11 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
 
     private const VS_BODY = '{"resourceType":"ValueSet","expansion":{"contains":[{"code":"1","system":"http://s","display":"One"}]}}';
 
-    /** Client credentials configured, and $cached (if any) in the session as a token still within its expiry. */
-    private function withClientCredentials(?string $cached): void
+    /**
+     * Client credentials configured, and $cached (if any) in the session as a token still within
+     * its expiry - one the server has accepted before, unless $accepted is false.
+     */
+    private function withClientCredentials(?string $cached, bool $accepted = true): void
     {
         $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
         $this->module->systemSettings['authentication_type'] = 'cc';
@@ -2002,6 +2005,9 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         if ($cached !== null) {
             $_SESSION['FHIR_ONTOLOGY_TOKEN'] = $cached;
             $_SESSION['FHIR_ONTOLOGY_TOKEN_EXPIRES'] = time() + 600;
+            if ($accepted) {
+                $_SESSION['FHIR_ONTOLOGY_TOKEN_ACCEPTED'] = $cached;
+            }
         }
     }
 
@@ -2167,5 +2173,103 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         $this->module->getValueSetInfo('http://example.test/vs');
 
         $this->assertSame(0, (int) $this->module->systemSettings['fhir_breaker_failures']);
+    }
+
+    public function testATokenTheServerHasNeverAcceptedIsNotRetried(): void
+    {
+        $this->withClientCredentials('old', false);
+        FakeHttpTransport::$queue = [['{}', 401]];
+
+        $this->assertFalse($this->module->getValueSetInfo('http://example.test/vs'));
+
+        $this->assertSame(['GET old'], $this->requestsSent());
+    }
+
+    public function testAServerThatRefusesEveryTokenCostsOneRequestPerLookup(): void
+    {
+        $this->withClientCredentials(null);
+        FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 401]];
+        $this->module->getValueSetInfo('http://example.test/vs');
+
+        FakeHttpTransport::$calls = [];
+        FakeHttpTransport::$queue = [['{}', 401]];
+        $this->module->getValueSetInfo('http://example.test/vs');
+
+        $this->assertSame(['GET new'], $this->requestsSent(), 'the cached token, refused before, is not replaced');
+    }
+
+    public function testATokenThatWorkedIsReplacedWhenItIsLaterRefused(): void
+    {
+        $this->withClientCredentials('old', false);
+        FakeHttpTransport::$queue = [[self::VS_BODY, 200]];
+        $this->module->getValueSetInfo('http://example.test/vs');
+
+        FakeHttpTransport::$calls = [];
+        FakeHttpTransport::$queue = [['{}', 401], ['{"access_token":"new"}', 200], [self::VS_BODY, 200]];
+        $this->assertSame(self::VS_BODY, $this->module->getValueSetInfo('http://example.test/vs'));
+
+        $this->assertSame(['GET old', 'POST -', 'GET new'], $this->requestsSent());
+    }
+
+    public function testTheWholeLookupWithItsRetryCountsForTheBreaker(): void
+    {
+        $this->withClientCredentials('old');
+        $this->module->systemSettings['fhir_timeout'] = 1;
+        FakeHttpTransport::$delay = 0.3;
+        FakeHttpTransport::$queue = [['{}', 401], ['{"access_token":"new"}', 200], ['{}', 500]];
+
+        $this->assertFalse($this->module->getValueSetInfo('http://example.test/vs'));
+
+        $this->assertSame(1, (int) $this->module->systemSettings['fhir_breaker_failures'], 'three 0.3s requests: 0.9s of a 1s timeout');
+    }
+
+    public function testATokenAnotherRequestHasStoredSinceIsNotForgotten(): void
+    {
+        $_SESSION['FHIR_ONTOLOGY_TOKEN'] = 'newer';
+        $_SESSION['FHIR_ONTOLOGY_TOKEN_EXPIRES'] = time() + 600;
+
+        \Closure::bind(fn () => $this->forgetClientCredentialsToken('old'), $this->module, FhirOntologyAutocompleteExternalModule::class)();
+        $this->assertSame('newer', $_SESSION['FHIR_ONTOLOGY_TOKEN']);
+
+        \Closure::bind(fn () => $this->forgetClientCredentialsToken('newer'), $this->module, FhirOntologyAutocompleteExternalModule::class)();
+        $this->assertArrayNotHasKey('FHIR_ONTOLOGY_TOKEN', $_SESSION);
+    }
+
+    public function testATokenEndpointWithSpacesAroundItIsUsedTrimmed(): void
+    {
+        FakeHttpTransport::$response = '{"access_token":"t"}';
+        $this->module->validateSettings($this->settingsForCheck(['authentication_type' => 'cc',
+            'cc_token_endpoint' => ' https://auth.example.test/token ', 'cc_client_id' => 'id', 'cc_client_secret' => 'secret']));
+        $this->assertSame('https://auth.example.test/token', FakeHttpTransport::$calls[0]['url']);
+
+        FakeHttpTransport::reset();
+        $this->withClientCredentials(null);
+        $this->module->systemSettings['cc_token_endpoint'] = ' https://ts.example.test/fhir/token ';
+        FakeHttpTransport::$response = '{"access_token":"t"}';
+        $this->module->getAuthHeader();
+        $this->assertSame('https://ts.example.test/fhir/token', FakeHttpTransport::$calls[0]['url']);
+    }
+
+    public function testAnOpenBreakerWithClientCredentialsNamesTheTokenEndpointToo(): void
+    {
+        $this->withClientCredentials(null);
+        $this->module->systemSettings['fhir_breaker_open_until'] = time() + 60;
+
+        $result = $this->module->findValueSet('name', 'asthma');
+
+        $this->assertSame(['error' => 'The terminology server or its token endpoint is not responding. Please try again shortly.'], $result);
+    }
+
+    public function testALookupWithoutATokenMarksNoTokenAccepted(): void
+    {
+        $this->withClientCredentials(null);
+        FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 401]];
+        $this->module->getValueSetInfo('http://example.test/vs');
+
+        $this->module->systemSettings['authentication_type'] = 'none';
+        FakeHttpTransport::$queue = [[self::VS_BODY, 200]];
+        $this->module->getValueSetInfo('http://example.test/vs');
+
+        $this->assertArrayNotHasKey('FHIR_ONTOLOGY_TOKEN_ACCEPTED', $_SESSION, 'the refused token was not sent this time');
     }
 }

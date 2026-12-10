@@ -70,6 +70,12 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
     /** Whether the latest getAuthHeader()'s client-credentials token came from the session cache. */
     private bool $lastTokenFromCache = false;
 
+    /** Whether the terminology server has accepted that cached token before. */
+    private bool $lastTokenAccepted = false;
+
+    /** The latest getAuthHeader()'s client-credentials token, if it got one. */
+    private ?string $lastToken = null;
+
     /** validateSettings() checks with the "Skip TLS certificate checks" value being saved: see getSkipTlsVerify(). */
     private ?bool $skipTlsVerifyOverride = null;
 
@@ -240,7 +246,7 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
         if ($authType === 'cc' && trim((string) ($settings['cc_token_endpoint'] ?? '')) === '') {
             $errors .= "The OAuth2 token endpoint is empty: enter the URL client credentials are exchanged at for a token\n";
         } elseif ($authType === 'cc') {
-            $authEndpoint = $settings['cc_token_endpoint'];
+            $authEndpoint = trim((string) $settings['cc_token_endpoint']);
             $clientId = $settings['cc_client_id'];
             $clientSecret = $settings['cc_client_secret'];
 
@@ -1065,7 +1071,9 @@ EOD;
             // from "no matches" instead of returning a misleadingly successful
             // empty result (see getValueSetInfo(), which does the equivalent with
             // a false return).
-            return ['error' => self::NOT_RESPONDING_MESSAGE];
+            return ['error' => $this->getSystemSetting('authentication_type') === 'cc'
+                ? 'The terminology server or its token endpoint is not responding. Please try again shortly.'
+                : self::NOT_RESPONDING_MESSAGE];
         }
         if ('GET' === $method) {
             $fullUrl = $this->getFhirServerUri() . $url . '?' . http_build_query($params);
@@ -1110,10 +1118,12 @@ EOD;
 
     /**
      * Sends a lookup with the configured authentication, and counts its outcome for the circuit
-     * breaker (a success, or a failure that took close to the timeout). When the terminology
-     * server answers 401 to a client-credentials token from the session cache - revoked, or
-     * signed with a key it has rotated out - the cached token is dropped and the request sent
-     * once more with a new one. A token fetched for this lookup isn't retried, nor is a 403.
+     * breaker (a success, or a failure after close to the timeout - the whole lookup's time, a
+     * retry and its token request included). When the terminology server answers 401 to a
+     * client-credentials token from the session cache that it has accepted before - revoked, or
+     * signed with a key it has rotated out - the token is dropped and the request sent once more
+     * with a new one. A token it has never accepted isn't retried (a server that refuses every
+     * token would otherwise cost a token request on every lookup), nor is a 403.
      *
      * @param callable(list<string>): (string|false) $send sends the request with these headers
      * @return string|false|null the body, false if the request failed, or null if no token
@@ -1121,21 +1131,24 @@ EOD;
      */
     private function sendWithAuth(callable $send)
     {
+        $startedAt = microtime(true);
         $authHeader = $this->getAuthHeader();
         if ($authHeader === false) {
             return null;
         }
-        $startedAt = microtime(true);
         $result = $send($authHeader !== null ? ['User-Agent: Redcap', $authHeader] : ['User-Agent: Redcap']);
-        if ($result === false && $this->lastHttpStatus === 401 && $this->lastTokenFromCache) {
+        if ($result === false && $this->lastHttpStatus === 401 && $this->lastTokenFromCache && $this->lastTokenAccepted) {
             error_log('FhirOntologyAutocompleteExternalModule: the terminology server refused the cached access token - fetching a new one');
-            $this->forgetClientCredentialsToken();
+            $this->forgetClientCredentialsToken($this->lastToken);
             $authHeader = $this->getAuthHeader();
             if ($authHeader === false) {
                 return null;
             }
-            $startedAt = microtime(true);
             $result = $send(['User-Agent: Redcap', (string) $authHeader]);
+        }
+        if ($this->lastToken !== null && ($result !== false || $this->lastHttpStatus !== 401)) {
+            // (the server took this token: a later 401 to it means it was revoked)
+            $_SESSION['FHIR_ONTOLOGY_TOKEN_ACCEPTED'] = $this->lastToken;
         }
         if ($result === false) {
             $this->recordFhirFailureIfSlow(microtime(true) - $startedAt);
@@ -1794,9 +1807,11 @@ EOD;
     {
         $this->lastTokenFailed = false;
         $this->lastTokenFromCache = false;
+        $this->lastTokenAccepted = false;
+        $this->lastToken = null;
         $authType = $this->getSystemSetting('authentication_type');
         if ($authType === 'cc') {
-            $authEndpoint = $this->getSystemSetting('cc_token_endpoint');
+            $authEndpoint = trim((string) $this->getSystemSetting('cc_token_endpoint'));
             $clientId = $this->getSystemSetting('cc_client_id');
             $clientSecret = $this->getSystemSetting('cc_client_secret');
 
@@ -1808,6 +1823,7 @@ EOD;
                 $this->recordFhirFailureIfSlow(microtime(true) - $startedAt);
                 return false;
             }
+            $this->lastToken = (string) $authToken;
             return 'Authorization: Bearer ' . $authToken;
         }
         elseif ($authType === 'basic') {
@@ -1830,6 +1846,7 @@ EOD;
                 $cached = FhirRequestPolicy::bearerToken($_SESSION['FHIR_ONTOLOGY_TOKEN']);
                 if ($cached !== null) {
                     $this->lastTokenFromCache = true;
+                    $this->lastTokenAccepted = ($_SESSION['FHIR_ONTOLOGY_TOKEN_ACCEPTED'] ?? null) === $cached;
                     return $cached;
                 }
             }
@@ -1886,17 +1903,23 @@ EOD;
             error_log("Failed to negotiate auth token : {$error_code} - {$error_message}");
         }
         if ($clear) {
-            $this->forgetClientCredentialsToken();
+            $this->forgetClientCredentialsToken(null);
             return false;
         }
         return $_SESSION['FHIR_ONTOLOGY_TOKEN'];
     }
 
-    /** Drops the cached client-credentials token, so the next lookup fetches a new one. */
-    private function forgetClientCredentialsToken(): void
+    /**
+     * Drops the cached client-credentials token, so the next lookup fetches a new one - only if
+     * it is still $refused (another request in the session may have stored a new one since),
+     * or whatever is cached if $refused is null.
+     */
+    private function forgetClientCredentialsToken(?string $refused): void
     {
-        unset($_SESSION['FHIR_ONTOLOGY_TOKEN_EXPIRES']);
-        unset($_SESSION['FHIR_ONTOLOGY_TOKEN']);
+        if ($refused !== null && ($_SESSION['FHIR_ONTOLOGY_TOKEN'] ?? null) !== $refused) {
+            return;
+        }
+        unset($_SESSION['FHIR_ONTOLOGY_TOKEN_EXPIRES'], $_SESSION['FHIR_ONTOLOGY_TOKEN'], $_SESSION['FHIR_ONTOLOGY_TOKEN_ACCEPTED']);
     }
 }
 
