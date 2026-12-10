@@ -49,6 +49,9 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
     /** Whether the latest request failed because the server's TLS certificate couldn't be verified. */
     private bool $lastTlsFailure = false;
 
+    /** Whether the latest request failed because PHP's CA bundle on this server couldn't be loaded. */
+    private bool $lastCaBundleFailure = false;
+
     /** The latest request's status, if the server refused it (400 or above), else null. */
     private ?int $lastHttpStatus = null;
 
@@ -60,6 +63,7 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
 
     /** For the Online Designer when a lookup fails: a redirect, a certificate, a refusal or a token need an admin, not a retry. */
     private const REFUSED_REDIRECT_MESSAGE = 'The terminology server redirected the request, and the module does not follow redirects. An administrator needs to check the FHIR API URL in the module settings.';
+    private const INCOMPLETE_REDIRECT_MESSAGE = "The terminology server's redirects could not be followed to the end. An administrator needs to check the FHIR API URL in the module settings.";
     private const TLS_FAILURE_MESSAGE = "The terminology server's TLS certificate could not be verified. An administrator needs to check the module settings.";
     private const TOKEN_FAILED_MESSAGE = 'No access token could be obtained for the terminology server. An administrator needs to check the authentication settings of the module.';
     private const NOT_RESPONDING_MESSAGE = 'The terminology server is not responding. Please try again shortly.';
@@ -220,10 +224,7 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
     private function checkServerSettings(array $settings, $fhirUrl, array $headers, $authType, bool $followRedirects): string
     {
         $errors = '';
-        $metadata = $this->httpGet($fhirUrl . '/metadata', $headers, $fhirUrl, $followRedirects);
-        if ($metadata === FALSE) {
-            $errors .= "Failed to get metadata for fhir server at '" . $this->forDialog($fhirUrl) . "'" . $this->requestFailureAdvice('/metadata') . "\n";
-        }
+        $metadataHeaders = $headers;
         if ($authType === 'cc') {
             $authEndpoint = $settings['cc_token_endpoint'];
             $clientId = $settings['cc_client_id'];
@@ -233,7 +234,8 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
             $params = array(
                 'grant_type' => 'client_credentials'
             );
-            $headers[] = 'Authorization: Basic ' . base64_encode($clientId . ':' . $clientSecret);
+            $tokenHeaders = $headers;
+            $tokenHeaders[] = 'Authorization: Basic ' . base64_encode($clientId . ':' . $clientSecret);
 
             try {
                 // $authEndpoint is passed as both the URL and its own base, so
@@ -242,7 +244,7 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
                 // and host present, no dot-segment traversal, no stray credentials)
                 // on a value an admin just typed, but it is not a containment
                 // boundary check the way the other call sites use $baseOverride.
-                $response = $this->httpPost($authEndpoint, $params, 'application/x-www-form-urlencoded', $headers, $authEndpoint, $followRedirects);
+                $response = $this->httpPost($authEndpoint, $params, 'application/x-www-form-urlencoded', $tokenHeaders, $authEndpoint, $followRedirects);
                 if ($response === false) {
                     // $http_response_header is populated inside httpPost()'s own scope, not
                     // here, so it is never available at this call site - do not promise a
@@ -260,11 +262,18 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
                         $errors .= "Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - no access_token in the response: " . substr((string) json_encode($response, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), 0, 500) . "\n";
                     } else if (FhirRequestPolicy::bearerToken($responseJson['access_token']) === null) {
                         $errors .= "The Authentication Token from '" . $this->forDialog($authEndpoint) . "' can't be sent in a header (it must be printable ASCII text with no spaces)\n";
+                    } else {
+                        // (the metadata probe goes with the token, as lookups do: a server may refuse it without)
+                        $metadataHeaders[] = 'Authorization: Bearer ' . FhirRequestPolicy::bearerToken($responseJson['access_token']);
                     }
                 }
             } catch (\Exception $e) {
                 $errors .= "Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' got exception: " . $this->forDialog($e->getMessage()) . "\n";
             }
+        }
+        $metadata = $this->httpGet($fhirUrl . '/metadata', $metadataHeaders, $fhirUrl, $followRedirects);
+        if ($metadata === FALSE) {
+            $errors = "Failed to get metadata for fhir server at '" . $this->forDialog($fhirUrl) . "'" . $this->requestFailureAdvice('/metadata') . "\n" . $errors;
         }
         return $errors;
     }
@@ -278,6 +287,10 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
      */
     private function requestFailureAdvice(string $probeSuffix = ''): string
     {
+        if ($this->lastCaBundleFailure) {
+            return " - PHP's CA bundle on the REDCap server could not be loaded, so no certificate can be checked. Point"
+                . ' curl.cainfo and openssl.cafile in php.ini at a CA bundle that exists';
+        }
         if ($this->lastTlsFailure) {
             return " - the server's TLS certificate could not be verified (it may be self-signed, from an internal"
                 . " certificate authority, expired, or for another host name). Give the server a certificate from a public"
@@ -323,9 +336,16 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
     private function lookupFailureMessage(): string
     {
         if ($this->lastTokenFailed) {
+            // (the token request's own failure, if it recorded one)
+            if ($this->lastTlsFailure || $this->lastCaBundleFailure) {
+                return self::TOKEN_FAILED_MESSAGE . " The token endpoint's TLS certificate could not be verified.";
+            }
+            if ($this->lastHttpStatus !== null) {
+                return self::TOKEN_FAILED_MESSAGE . ' The token endpoint refused the request (HTTP ' . $this->lastHttpStatus . ').';
+            }
             return self::TOKEN_FAILED_MESSAGE;
         }
-        if ($this->lastTlsFailure) {
+        if ($this->lastTlsFailure || $this->lastCaBundleFailure) {
             return self::TLS_FAILURE_MESSAGE;
         }
         if (in_array($this->lastHttpStatus, [401, 403, 407], true)) {
@@ -337,7 +357,10 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
             // (the server's answer about this request, e.g. 404 for a value set it doesn't have)
             return 'The terminology server could not answer the request (HTTP ' . $this->lastHttpStatus . ').';
         }
-        if ($this->lastRefusedRedirect !== null || $this->lastRedirectIncomplete) {
+        if ($this->lastRedirectIncomplete) {
+            return self::INCOMPLETE_REDIRECT_MESSAGE;
+        }
+        if ($this->lastRefusedRedirect !== null) {
             return self::REFUSED_REDIRECT_MESSAGE;
         }
         return self::NOT_RESPONDING_MESSAGE;
@@ -1125,6 +1148,7 @@ EOD;
         $this->lastRefusalByFallback = false;
         $this->lastRedirectIncomplete = false;
         $this->lastTlsFailure = false;
+        $this->lastCaBundleFailure = false;
         $this->lastHttpStatus = null;
         $this->lastTokenFailed = false;
     }
@@ -1148,7 +1172,7 @@ EOD;
         $this->lastRefusalByFallback = $byFallback;
         $target = is_string($target) ? FhirRequestPolicy::resolveLocation($target, $fromUrl) : null;
         $this->lastRefusedRedirect = ($target !== null && $target !== '') ? $this->urlForLogging($target) : '';
-        error_log('FhirOntologyAutocompleteExternalModule: not following a redirect from ' . $this->urlForLogging($fromUrl)
+        error_log('FhirOntologyAutocompleteExternalModule: not following a redirect from ' . $this->requestForLogging($fromUrl)
             . ' to ' . ($this->lastRefusedRedirect !== '' ? json_encode($this->lastRefusedRedirect, JSON_UNESCAPED_SLASHES) : '(no Location)')
             . ' - ' . $why);
     }
@@ -1229,6 +1253,12 @@ EOD;
      * inclusion in log messages. Falls back to the original value if it cannot
      * be parsed as a URL.
      */
+    /** A request URL for the log: no credentials, and no query, which can hold the search a user typed. */
+    private function requestForLogging($url): string
+    {
+        return FhirRequestPolicy::withoutQuery($this->urlForLogging($url));
+    }
+
     private function urlForLogging($url)
     {
         if (!is_string($url) || '' === $url) {
@@ -1274,7 +1304,7 @@ EOD;
         $base = (null === $baseOverride) ? $this->getFhirServerUri() : $baseOverride;
         if (!FhirRequestPolicy::isWithinBase($fullUrl, $base)) {
             error_log('FhirOntologyAutocompleteExternalModule: httpGet refused URL outside configured FHIR server - url='
-                . $this->urlForLogging($fullUrl) . ' base=' . $this->urlForLogging($base));
+                . $this->requestForLogging($fullUrl) . ' base=' . $this->urlForLogging($base));
             return false;
         }
         $timeout = $this->getFhirTimeout();
@@ -1384,10 +1414,10 @@ EOD;
             $status = FhirRequestPolicy::responseStatus($responseHeaders);
             if ($status !== null && $status >= 400) {
                 $this->lastHttpStatus = $status;
-                error_log('FhirOntologyAutocompleteExternalModule: ' . $this->urlForLogging($fullUrl) . ' answered HTTP ' . $status);
+                error_log('FhirOntologyAutocompleteExternalModule: ' . $this->requestForLogging($fullUrl) . ' answered HTTP ' . $status);
             } elseif (FhirRequestPolicy::isCertificateWarning($warnings)) {
                 $this->lastTlsFailure = true;
-                error_log('FhirOntologyAutocompleteExternalModule: the TLS certificate of ' . $this->urlForLogging($fullUrl)
+                error_log('FhirOntologyAutocompleteExternalModule: the TLS certificate of ' . $this->requestForLogging($fullUrl)
                     . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"');
             }
         }
@@ -1439,13 +1469,13 @@ EOD;
             // (still a redirect after following: more than 10, to a scheme other than http/https, or
             // somewhere curl couldn't reach)
             $this->lastRedirectIncomplete = true;
-            error_log('FhirOntologyAutocompleteExternalModule: could not follow the redirects from ' . $this->urlForLogging($fullUrl)
+            error_log('FhirOntologyAutocompleteExternalModule: could not follow the redirects from ' . $this->requestForLogging($fullUrl)
                 . ' to the end (more than 10, to a URL that is not http or https, or to a server that did not answer)');
             return false;
         }
         if ($status >= 400) {
             $this->lastHttpStatus = $status;
-            error_log('FhirOntologyAutocompleteExternalModule: ' . $this->urlForLogging($fullUrl) . ' answered HTTP ' . $status);
+            error_log('FhirOntologyAutocompleteExternalModule: ' . $this->requestForLogging($fullUrl) . ' answered HTTP ' . $status);
             return false;
         }
         if ($status != 0) {
@@ -1453,20 +1483,27 @@ EOD;
         }
         if ($errno === CURLE_OPERATION_TIMEDOUT) {
             // (the timeout is the whole request's: not spent again on the fallback)
-            error_log('FhirOntologyAutocompleteExternalModule: no answer from ' . $this->urlForLogging($fullUrl) . ' within the timeout');
+            error_log('FhirOntologyAutocompleteExternalModule: no answer from ' . $this->requestForLogging($fullUrl) . ' within the timeout');
+            return false;
+        }
+        if (FhirRequestPolicy::isCaBundleError($errno)) {
+            // (this server's own setup, not the remote certificate: the fallback would use the same bundle)
+            $this->lastCaBundleFailure = true;
+            error_log('FhirOntologyAutocompleteExternalModule: PHP\'s CA bundle could not be loaded for ' . $this->requestForLogging($fullUrl)
+                . ' - check curl.cainfo / openssl.cafile in php.ini');
             return false;
         }
         if (FhirRequestPolicy::isCertificateError($errno)) {
             // (the fallback checks the certificate too, so it would only fail again)
             $this->lastTlsFailure = true;
-            error_log('FhirOntologyAutocompleteExternalModule: the TLS certificate of ' . $this->urlForLogging($fullUrl)
+            error_log('FhirOntologyAutocompleteExternalModule: the TLS certificate of ' . $this->requestForLogging($fullUrl)
                 . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"');
             return false;
         }
         if ($followRedirects && is_array($info) && (int) ($info['redirect_count'] ?? 0) > 0) {
             // (redirected, then the next server didn't answer: the fallback would only refuse the first redirect)
             $this->lastRedirectIncomplete = true;
-            error_log('FhirOntologyAutocompleteExternalModule: could not follow the redirects from ' . $this->urlForLogging($fullUrl)
+            error_log('FhirOntologyAutocompleteExternalModule: could not follow the redirects from ' . $this->requestForLogging($fullUrl)
                 . ' to the end (more than 10, to a URL that is not http or https, or to a server that did not answer)');
             return false;
         }
@@ -1546,7 +1583,7 @@ EOD;
         }
         if (!$allowed) {
             error_log('FhirOntologyAutocompleteExternalModule: httpPost refused URL outside configured FHIR server - url='
-                . $this->urlForLogging($fullUrl) . ' base=' . $this->urlForLogging($baseForLog));
+                . $this->requestForLogging($fullUrl) . ' base=' . $this->urlForLogging($baseForLog));
             return false;
         }
         $timeout = $this->getFhirTimeout();

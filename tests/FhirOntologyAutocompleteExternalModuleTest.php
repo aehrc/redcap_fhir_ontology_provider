@@ -1742,4 +1742,102 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         $result = $this->module->redcap_module_ajax('get-valueset-info', ['valueSet' => 'http://example.test/vs'], null);
         $this->assertStringContainsString('An administrator needs to check', $result['error']);
     }
+
+    // --- review fixes ---
+
+    public function testWithClientCredentialsTheMetadataProbeGoesWithTheToken(): void
+    {
+        FakeHttpTransport::$response = json_encode(['access_token' => 'tok-1', 'expires_in' => 3600, 'resourceType' => 'CapabilityStatement']);
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'authentication_type' => 'cc', 'cc_token_endpoint' => 'https://auth.example.test/token',
+            'cc_client_id' => 'id', 'cc_client_secret' => 'secret',
+        ]));
+
+        $this->assertSame('', $errors);
+        $this->assertSame('https://auth.example.test/token', FakeHttpTransport::$calls[0]['url'], 'the token first');
+        $this->assertSame('http://ts.example.test/fhir/metadata', FakeHttpTransport::$calls[1]['url']);
+        $this->assertContains('Authorization: Bearer tok-1', FakeHttpTransport::$calls[1]['headers']);
+        $this->assertNotContains('Authorization: Basic ' . base64_encode('id:secret'), FakeHttpTransport::$calls[1]['headers'],
+            'the client secret only goes to the token endpoint');
+    }
+
+    public function testTheMetadataErrorStillComesFirst(): void
+    {
+        FakeHttpTransport::$response = false;
+        FakeHttpTransport::$httpCode = 503;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'authentication_type' => 'cc', 'cc_token_endpoint' => 'https://auth.example.test/token',
+            'cc_client_id' => 'id', 'cc_client_secret' => 'secret',
+        ]));
+
+        $this->assertStringStartsWith('Failed to get metadata', $errors);
+        $this->assertStringContainsString('Failed to get Authentication Token', $errors);
+    }
+
+    public function testTheLogLeavesOutTheQueryAUserTyped(): void
+    {
+        $log = (string) tempnam(sys_get_temp_dir(), 'fhirlog');
+        $previous = (string) ini_get('error_log');
+        ini_set('error_log', $log);
+        try {
+            $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+            FakeHttpTransport::$response = '{}';
+            FakeHttpTransport::$httpCode = 404;
+            $this->module->httpGet('https://ts.example.test/fhir/ValueSet/$expand?url=x&filter=asthma', []);
+            FakeHttpTransport::$httpCode = 0;
+            FakeHttpTransport::$errno = CURLE_OPERATION_TIMEDOUT;
+            $this->module->httpGet('https://ts.example.test/fhir/ValueSet/$expand?url=x&filter=asthma', []);
+            FakeHttpTransport::$errno = 60;
+            $this->module->httpGet('https://ts.example.test/fhir/ValueSet/$expand?url=x&filter=asthma', []);
+            $logged = (string) file_get_contents($log);
+        } finally {
+            ini_set('error_log', $previous);
+            @unlink($log);
+        }
+        $this->assertSame(3, substr_count($logged, 'https://ts.example.test/fhir/ValueSet/$expand'));
+        $this->assertStringNotContainsString('asthma', $logged);
+    }
+
+    public function testAMissingCaBundleIsNotBlamedOnTheServer(): void
+    {
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 77;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("PHP's CA bundle on the REDCap server could not be loaded", $errors);
+        $this->assertStringNotContainsString('Skip TLS', $errors, 'turning checks off is not the fix');
+    }
+
+    public function testAnUnfinishedRedirectChainIsNotCalledARefusal(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        $this->module->systemSettings['fhir_follow_redirects'] = true;
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 302;
+
+        $result = $this->module->redcap_module_ajax('get-valueset-info', ['valueSet' => 'http://example.test/vs'], null);
+
+        $this->assertStringContainsString('could not be followed to the end', $result['error']);
+        $this->assertStringNotContainsString('does not follow redirects', $result['error']);
+    }
+
+    public function testATokenFailureSaysWhyTheTokenRequestFailed(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        $this->module->systemSettings['authentication_type'] = 'cc';
+        $this->module->systemSettings['cc_token_endpoint'] = 'https://ts.example.test/fhir/token';
+        FakeHttpTransport::$response = '{"error":"invalid_client"}';
+        FakeHttpTransport::$httpCode = 401;
+
+        $result = $this->module->redcap_module_ajax('get-valueset-info', ['valueSet' => 'http://example.test/vs'], null);
+        $this->assertStringEndsWith('The token endpoint refused the request (HTTP 401).', $result['error']);
+
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 60;
+        $result = $this->module->redcap_module_ajax('get-valueset-info', ['valueSet' => 'http://example.test/vs'], null);
+        $this->assertStringEndsWith("The token endpoint's TLS certificate could not be verified.", $result['error']);
+    }
 }

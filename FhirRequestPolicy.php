@@ -121,12 +121,21 @@ class FhirRequestPolicy
 
     /**
      * Whether a curl error number means the server's TLS certificate couldn't be verified:
-     * CURLE_PEER_FAILED_VERIFICATION (60, which absorbed CURLE_SSL_CACERT), its old number 51, or
-     * CURLE_SSL_CACERT_BADFILE (77, no usable CA bundle).
+     * CURLE_PEER_FAILED_VERIFICATION (60, which absorbed CURLE_SSL_CACERT) or its old number 51.
      */
     public static function isCertificateError(int $errno): bool
     {
-        return $errno === 60 || $errno === 51 || $errno === 77;
+        return $errno === 60 || $errno === 51;
+    }
+
+    /**
+     * Whether a curl error number means PHP's own CA bundle couldn't be loaded (CURLE_SSL_CACERT_BADFILE,
+     * 77: curl.cainfo names a file that isn't there or isn't a bundle) - this server's setup, not the
+     * remote certificate.
+     */
+    public static function isCaBundleError(int $errno): bool
+    {
+        return $errno === 77;
     }
 
     /**

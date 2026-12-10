@@ -444,12 +444,14 @@ final class FhirRequestPolicyTest extends TestCase
 
     public function testIsCertificateError(): void
     {
-        foreach ([60, 51, 77] as $errno) {
+        foreach ([60, 51] as $errno) {
             $this->assertTrue(FhirRequestPolicy::isCertificateError($errno), (string) $errno);
         }
-        foreach ([0, 6, 7, 28, 35, 58] as $errno) {
+        foreach ([0, 6, 7, 28, 35, 58, 77] as $errno) {
             $this->assertFalse(FhirRequestPolicy::isCertificateError($errno), (string) $errno);
         }
+        $this->assertTrue(FhirRequestPolicy::isCaBundleError(77));
+        $this->assertFalse(FhirRequestPolicy::isCaBundleError(60));
     }
 
     public function testIsCertificateWarning(): void

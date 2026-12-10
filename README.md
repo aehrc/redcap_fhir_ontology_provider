@@ -33,8 +33,8 @@ In version 0.4 of this module, limited support for @HIDECHOICE was added.
 Before this change the module, like REDCap core, accepted any TLS certificate: expired, self-signed, or for another
 host. Now it checks the certificate and its host name, on the curl path and on the `file_get_contents` fallback,
 unless the new `Skip TLS certificate checks for the terminology server and token endpoint` setting is ticked.
-Saving the module settings says when a certificate couldn't be verified; at lookup time the PHP error log does, and
-the Online Designer says an administrator is needed. The better fixes are a certificate from a public certificate
+Saving the module settings says when a certificate couldn't be verified (or when PHP's own CA bundle can't be
+loaded); at lookup time the PHP error log does, and the Online Designer says an administrator is needed. The better fixes are a certificate from a public certificate
 authority, or adding your certificate authority to PHP's CA bundle (`curl.cainfo` and `openssl.cafile` in
 `php.ini`). Tick the setting only if neither is possible.
 - ***Why***
@@ -47,14 +47,18 @@ certificate, receive the client secret and Bearer tokens, and answer lookups wit
 Before, only 404, 407 and 5xx were, so a 401 from `/metadata` passed the settings check, and a 400/401/403 answer
 to a lookup was read as a result (an empty one). Now the settings check names the status. In the Online Designer, a
 401, 403 or 407 says an administrator needs to check the settings; any other status says the server could not answer
-the request.
+the request. A refused search shows no results at all, not the `Return 'No Results Found'` entry: the server didn't
+say there were no matches.
 - ***No lookup without the token it needs***
 With OAuth2 Client Credentials configured, a lookup used to be sent without a token when none could be obtained.
-Now it isn't sent, and the Online Designer says an access token couldn't be obtained.
+Now it isn't sent, and the Online Designer says an access token couldn't be obtained, and why. The settings check
+now gets the token first and sends it with its `/metadata` request, as lookups do, so a server that protects
+`/metadata` passes.
 - ***A request that runs out of time isn't sent again***
 When curl gave up at the timeout, the module used to send the same request again through the `file_get_contents`
 fallback, doubling the wait (and repeating token requests). Now the fallback is only used when curl is unavailable
-or can't connect.
+or the connection fails outright (refused, or a host name that doesn't resolve); a connection that times out isn't
+tried again either.
 - ***A token endpoint that answers 303 gets a GET***
 With redirects followed, a POST keeps its method and body across a 301 or 302 (and a 307 or 308), and becomes a GET
 after a 303, as HTTP defines.
