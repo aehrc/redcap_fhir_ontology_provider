@@ -1118,8 +1118,9 @@ EOD;
 
     /**
      * Sends a lookup with the configured authentication, and counts its outcome for the circuit
-     * breaker (a success, or a failure after close to the timeout - the whole lookup's time, a
-     * retry and its token request included). When the terminology server answers 401 to a
+     * breaker (a success, or a failure after close to the timeout - the lookup requests' time, a
+     * retry's included; a failed token request counts on its own, in getAuthHeader(), and a slow
+     * one that succeeded isn't charged to a fast refusal). When the terminology server answers 401 to a
      * client-credentials token from the session cache that it has accepted before - revoked, or
      * signed with a key it has rotated out - the token is dropped and the request sent once more
      * with a new one. A token it has never accepted isn't retried (a server that refuses every
@@ -1131,27 +1132,30 @@ EOD;
      */
     private function sendWithAuth(callable $send)
     {
-        $startedAt = microtime(true);
         $authHeader = $this->getAuthHeader();
         if ($authHeader === false) {
             return null;
         }
+        $startedAt = microtime(true);
         $result = $send($authHeader !== null ? ['User-Agent: Redcap', $authHeader] : ['User-Agent: Redcap']);
+        $elapsed = microtime(true) - $startedAt;
         if ($result === false && $this->lastHttpStatus === 401 && $this->lastTokenFromCache && $this->lastTokenAccepted) {
             error_log('FhirOntologyAutocompleteExternalModule: the terminology server refused the cached access token - fetching a new one');
-            $this->forgetClientCredentialsToken($this->lastToken);
+            $this->forgetClientCredentialsToken();
             $authHeader = $this->getAuthHeader();
             if ($authHeader === false) {
                 return null;
             }
+            $startedAt = microtime(true);
             $result = $send(['User-Agent: Redcap', (string) $authHeader]);
+            $elapsed += microtime(true) - $startedAt;
         }
-        if ($this->lastToken !== null && ($result !== false || $this->lastHttpStatus !== 401)) {
+        if ($this->lastToken !== null && FhirRequestPolicy::tokenWasAccepted($result, $this->lastHttpStatus)) {
             // (the server took this token: a later 401 to it means it was revoked)
             $_SESSION['FHIR_ONTOLOGY_TOKEN_ACCEPTED'] = $this->lastToken;
         }
         if ($result === false) {
-            $this->recordFhirFailureIfSlow(microtime(true) - $startedAt);
+            $this->recordFhirFailureIfSlow($elapsed);
         } else {
             $this->recordFhirSuccess();
         }
@@ -1903,22 +1907,15 @@ EOD;
             error_log("Failed to negotiate auth token : {$error_code} - {$error_message}");
         }
         if ($clear) {
-            $this->forgetClientCredentialsToken(null);
+            $this->forgetClientCredentialsToken();
             return false;
         }
         return $_SESSION['FHIR_ONTOLOGY_TOKEN'];
     }
 
-    /**
-     * Drops the cached client-credentials token, so the next lookup fetches a new one - only if
-     * it is still $refused (another request in the session may have stored a new one since),
-     * or whatever is cached if $refused is null.
-     */
-    private function forgetClientCredentialsToken(?string $refused): void
+    /** Drops the cached client-credentials token, so the next lookup fetches a new one. */
+    private function forgetClientCredentialsToken(): void
     {
-        if ($refused !== null && ($_SESSION['FHIR_ONTOLOGY_TOKEN'] ?? null) !== $refused) {
-            return;
-        }
         unset($_SESSION['FHIR_ONTOLOGY_TOKEN_EXPIRES'], $_SESSION['FHIR_ONTOLOGY_TOKEN'], $_SESSION['FHIR_ONTOLOGY_TOKEN_ACCEPTED']);
     }
 }

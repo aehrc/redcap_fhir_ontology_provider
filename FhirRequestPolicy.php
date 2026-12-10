@@ -56,6 +56,18 @@ class FhirRequestPolicy
         return $default;
     }
 
+    /**
+     * Whether a lookup's answer shows the server accepted the client-credentials token it carried:
+     * a result, or a refusal other than 401 (a 403, or a 404 for an unknown code, came after the
+     * token was checked). A timeout, a connection or certificate failure, or a 5xx shows nothing.
+     *
+     * @param string|false|null $result
+     */
+    public static function tokenWasAccepted($result, ?int $status): bool
+    {
+        return is_string($result) || ($status !== null && $status >= 400 && $status < 500 && $status !== 401);
+    }
+
     public static function countsAsFailure($elapsedSeconds, $timeout)
     {
         return $elapsedSeconds >= (self::SLOW_CALL_RATIO * $timeout);

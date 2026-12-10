@@ -2211,28 +2211,49 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         $this->assertSame(['GET old', 'POST -', 'GET new'], $this->requestsSent());
     }
 
-    public function testTheWholeLookupWithItsRetryCountsForTheBreaker(): void
+    public function testBothLookupRequestsOfARetryCountForTheBreaker(): void
     {
         $this->withClientCredentials('old');
         $this->module->systemSettings['fhir_timeout'] = 1;
-        FakeHttpTransport::$delay = 0.3;
+        FakeHttpTransport::$delay = 0.45;
         FakeHttpTransport::$queue = [['{}', 401], ['{"access_token":"new"}', 200], ['{}', 500]];
 
         $this->assertFalse($this->module->getValueSetInfo('http://example.test/vs'));
 
-        $this->assertSame(1, (int) $this->module->systemSettings['fhir_breaker_failures'], 'three 0.3s requests: 0.9s of a 1s timeout');
+        $this->assertSame(1, (int) $this->module->systemSettings['fhir_breaker_failures'], 'two 0.45s lookup requests: 0.9s of a 1s timeout');
     }
 
-    public function testATokenAnotherRequestHasStoredSinceIsNotForgotten(): void
+    public function testASlowTokenRequestIsNotChargedToAFastRefusal(): void
     {
-        $_SESSION['FHIR_ONTOLOGY_TOKEN'] = 'newer';
-        $_SESSION['FHIR_ONTOLOGY_TOKEN_EXPIRES'] = time() + 600;
+        $this->withClientCredentials(null);
+        $this->module->systemSettings['fhir_timeout'] = 1;
+        FakeHttpTransport::$delay = 0.5;
+        FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 400]];
 
-        \Closure::bind(fn () => $this->forgetClientCredentialsToken('old'), $this->module, FhirOntologyAutocompleteExternalModule::class)();
-        $this->assertSame('newer', $_SESSION['FHIR_ONTOLOGY_TOKEN']);
+        $this->assertFalse($this->module->getValueSetInfo('http://example.test/vs'));
 
-        \Closure::bind(fn () => $this->forgetClientCredentialsToken('newer'), $this->module, FhirOntologyAutocompleteExternalModule::class)();
-        $this->assertArrayNotHasKey('FHIR_ONTOLOGY_TOKEN', $_SESSION);
+        $this->assertSame(0, (int) ($this->module->systemSettings['fhir_breaker_failures'] ?? 0), 'the lookup took 0.5s of a 1s timeout');
+    }
+
+    public function testATokenWhoseLookupFailedForAnotherReasonIsNotMarkedAccepted(): void
+    {
+        foreach ([[false, 0, 28], ['{}', 503, 0]] as [$body, $code, $errno]) {
+            $_SESSION = [];
+            FakeHttpTransport::reset();
+            $this->withClientCredentials(null);
+            FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], [$body, $code]];
+            FakeHttpTransport::$errno = $errno;
+            $this->module->getValueSetInfo('http://example.test/vs');
+
+            $this->assertArrayNotHasKey('FHIR_ONTOLOGY_TOKEN_ACCEPTED', $_SESSION, "HTTP $code / errno $errno");
+        }
+
+        $_SESSION = [];
+        FakeHttpTransport::reset();
+        $this->withClientCredentials(null);
+        FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 404]];
+        $this->module->getValueSetInfo('http://example.test/vs');
+        $this->assertSame('new', $_SESSION['FHIR_ONTOLOGY_TOKEN_ACCEPTED'], 'a 404 came after the token was checked');
     }
 
     public function testATokenEndpointWithSpacesAroundItIsUsedTrimmed(): void
