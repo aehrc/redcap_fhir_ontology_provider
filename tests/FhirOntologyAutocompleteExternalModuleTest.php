@@ -2238,7 +2238,7 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
     public function testATokenWhoseLookupFailedForAnotherReasonIsNotMarkedAccepted(): void
     {
         foreach ([[false, 0, 28], ['{}', 503, 0]] as [$body, $code, $errno]) {
-            $_SESSION = [];
+            $this->clearSession();
             FakeHttpTransport::reset();
             $this->withClientCredentials(null);
             FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], [$body, $code]];
@@ -2248,12 +2248,12 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
             $this->assertArrayNotHasKey('FHIR_ONTOLOGY_TOKEN_ACCEPTED', $_SESSION, "HTTP $code / errno $errno");
         }
 
-        $_SESSION = [];
+        $this->clearSession();
         FakeHttpTransport::reset();
         $this->withClientCredentials(null);
         FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 404]];
         $this->module->getValueSetInfo('http://example.test/vs');
-        $this->assertSame('new', $_SESSION['FHIR_ONTOLOGY_TOKEN_ACCEPTED'], 'a 404 came after the token was checked');
+        $this->assertSame('new', $_SESSION['FHIR_ONTOLOGY_TOKEN_ACCEPTED'] ?? null, 'a 404 came after the token was checked');
     }
 
     public function testATokenEndpointWithSpacesAroundItIsUsedTrimmed(): void
@@ -2292,5 +2292,11 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         $this->module->getValueSetInfo('http://example.test/vs');
 
         $this->assertArrayNotHasKey('FHIR_ONTOLOGY_TOKEN_ACCEPTED', $_SESSION, 'the refused token was not sent this time');
+    }
+
+    /** (a method, so Psalm doesn't take $_SESSION as empty after the module has written to it) */
+    private function clearSession(): void
+    {
+        $_SESSION = [];
     }
 }
