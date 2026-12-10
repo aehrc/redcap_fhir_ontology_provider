@@ -35,6 +35,9 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
         /** curl_errno(): e.g. CURLE_OPERATION_TIMEDOUT or 60 (certificate) with an http_code of 0. */
         public static int $errno = 0;
 
+        /** curl_getinfo(CURLINFO_HTTP_CONNECTCODE): a proxy's answer to an https CONNECT. */
+        public static int $connectCode = 0;
+
         public static function reset(): void
         {
             self::$calls = [];
@@ -43,6 +46,7 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
             self::$redirectUrl = '';
             self::$redirectCount = 0;
             self::$errno = 0;
+            self::$connectCode = 0;
         }
     }
 
@@ -86,6 +90,9 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
 
     function curl_getinfo($handle, $opt = null)
     {
+        if ($opt === CURLINFO_HTTP_CONNECTCODE) {
+            return FakeHttpTransport::$connectCode;
+        }
         // Reports success (200) unless a test sets FakeHttpTransport::$httpCode
         // (e.g. a 3xx with $redirectUrl, for the redirect setting). Set
         // FakeHttpTransport::$response = false to simulate a failed call instead
