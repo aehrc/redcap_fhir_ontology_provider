@@ -461,4 +461,22 @@ final class FhirRequestPolicyTest extends TestCase
         $this->assertFalse(FhirRequestPolicy::isCertificateWarning(['file_get_contents(): Failed to enable crypto', 'Failed to open stream: operation failed']));
         $this->assertFalse(FhirRequestPolicy::isCertificateWarning([]));
     }
+
+    public function testTokenWasAcceptedOnlyWhenTheServerAnsweredAfterCheckingIt(): void
+    {
+        $this->assertTrue(FhirRequestPolicy::tokenWasAccepted('{}', null));
+        $this->assertTrue(FhirRequestPolicy::tokenWasAccepted(false, 403));
+        $this->assertTrue(FhirRequestPolicy::tokenWasAccepted(false, 404));
+        $this->assertTrue(FhirRequestPolicy::tokenWasAccepted(false, 400));
+        $this->assertTrue(FhirRequestPolicy::tokenWasAccepted(false, 499));
+        $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, 401));
+        $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, 407), "a proxy's");
+        $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, 408), "a gateway's");
+        $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, 429), "a gateway's");
+        $this->assertTrue(FhirRequestPolicy::tokenWasAccepted(false, 422));
+        $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, null), 'a timeout or a connection failure');
+        $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, 500));
+        $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, 399));
+        $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(null, null), 'no token, nothing sent');
+    }
 }

@@ -38,6 +38,20 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
         /** curl_getinfo(CURLINFO_HTTP_CONNECTCODE): a proxy's answer to an https CONNECT. */
         public static int $connectCode = 0;
 
+        /**
+         * Answers for the next requests, in order, each [body, http_code]: a request takes the
+         * first. Once it is empty, requests get $response/$httpCode again.
+         *
+         * @var list<array{0: string|false, 1: int}>
+         */
+        public static array $queue = [];
+
+        /** Seconds curl_exec() takes, for the circuit breaker's slow-failure rule. */
+        public static float $delay = 0.0;
+
+        /** @var array{0: string|false, 1: int}|null the queued answer the latest request took */
+        public static ?array $current = null;
+
         public static function reset(): void
         {
             self::$calls = [];
@@ -47,6 +61,9 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
             self::$redirectCount = 0;
             self::$errno = 0;
             self::$connectCode = 0;
+            self::$queue = [];
+            self::$delay = 0.0;
+            self::$current = null;
         }
     }
 
@@ -85,7 +102,11 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
     {
         $isPost = array_key_exists(CURLOPT_POSTFIELDS, $handle->options);
         recordCall($handle, $isPost);
-        return FakeHttpTransport::$response;
+        FakeHttpTransport::$current = FakeHttpTransport::$queue !== [] ? array_shift(FakeHttpTransport::$queue) : null;
+        if (FakeHttpTransport::$delay > 0) {
+            usleep((int) (FakeHttpTransport::$delay * 1000000));
+        }
+        return FakeHttpTransport::$current !== null ? FakeHttpTransport::$current[0] : FakeHttpTransport::$response;
     }
 
     function curl_getinfo($handle, $opt = null)
@@ -98,7 +119,7 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
         // FakeHttpTransport::$response = false to simulate a failed call instead
         // (matches the old http_get()/http_post() fakes' behavior exactly, so no
         // other test needed to change for this).
-        return ['http_code' => FakeHttpTransport::$httpCode, 'redirect_url' => FakeHttpTransport::$redirectUrl,
+        return ['http_code' => FakeHttpTransport::$current !== null ? FakeHttpTransport::$current[1] : FakeHttpTransport::$httpCode, 'redirect_url' => FakeHttpTransport::$redirectUrl,
             'redirect_count' => FakeHttpTransport::$redirectCount];
     }
 
