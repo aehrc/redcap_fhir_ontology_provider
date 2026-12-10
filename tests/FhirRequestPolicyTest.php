@@ -470,6 +470,10 @@ final class FhirRequestPolicyTest extends TestCase
         $this->assertTrue(FhirRequestPolicy::tokenWasAccepted(false, 400));
         $this->assertTrue(FhirRequestPolicy::tokenWasAccepted(false, 499));
         $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, 401));
+        $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, 407), "a proxy's");
+        $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, 408), "a gateway's");
+        $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, 429), "a gateway's");
+        $this->assertTrue(FhirRequestPolicy::tokenWasAccepted(false, 422));
         $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, null), 'a timeout or a connection failure');
         $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, 500));
         $this->assertFalse(FhirRequestPolicy::tokenWasAccepted(false, 399));
