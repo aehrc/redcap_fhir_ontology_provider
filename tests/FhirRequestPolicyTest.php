@@ -421,6 +421,9 @@ final class FhirRequestPolicyTest extends TestCase
         $this->assertSame('http://ts.example.test:8080/r4/metadata', FhirRequestPolicy::resolveLocation('/r4/metadata', $from));
         $this->assertSame('http://ts.example.test:8080/fhir/other', FhirRequestPolicy::resolveLocation('other', $from));
         $this->assertSame('http://ts.example.test:8080/fhir/metadata?y=2', FhirRequestPolicy::resolveLocation('?y=2', $from));
+        $this->assertSame('http://ts.example.test:8080/fhir/metadata?x=1#f', FhirRequestPolicy::resolveLocation('#f', $from));
+        $this->assertSame('http://ts.example.test:8080/fhir/metadata?x=1', FhirRequestPolicy::resolveLocation('', $from));
+        $this->assertSame('https://h.test/p#f', FhirRequestPolicy::resolveLocation('#f', 'https://h.test/p'));
         $this->assertNull(FhirRequestPolicy::resolveLocation('/r4', 'not a url'));
     }
 
