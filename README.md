@@ -27,6 +27,26 @@ behind a proxy server.
 
 In version 0.4 of this module, limited support for @HIDECHOICE was added.
 
+### Redirects are no longer followed by default
+
+- ***Upgrade note: if your terminology server or token endpoint redirects, lookups stop until you act***
+Before this change the module followed up to 10 HTTP redirects, as REDCap core's own `http_get()`/`http_post()`
+do. Now a redirect is refused and the request fails, unless the new `Follow HTTP redirects from the terminology
+server` setting is ticked. If your `FHIR API URL` or token endpoint answers with a redirect (for example `http://`
+to `https://`, or a missing trailing path), either enter the URL it redirects to (the better fix), or tick that
+setting. Saving the module settings checks the server and names the URL it was redirected to; at lookup time the
+PHP error log does.
+- ***Why***
+Every URL the module builds is checked against the configured server before it is sent (see "Outbound FHIR
+requests are now constrained to the configured server" below). A redirect was followed after that check, so a
+terminology server (or anything able to answer for it) could send the module to an address the check would have
+refused, such as `http://169.254.169.254/` or another port on the same host. On libcurl older than 7.83, the
+Bearer token could also go with a same-host redirect from `https://` to `http://`.
+- ***The no-curl fallback never follows redirects***
+When PHP's curl extension is unavailable the module falls back to `file_get_contents`, whose stream wrapper would
+send the `Authorization` header to any host a redirect names. So that path refuses redirects even with the
+setting ticked.
+
 ### @HIDECHOICE fix and @FHIR-ONTOLOGY-HIDECHOICE
 
 - ***Fixed: @HIDECHOICE was silently ignored on every real autocomplete search***
@@ -124,7 +144,8 @@ does directly.
 Every URL this module builds before sending a request is checked against the configured `FHIR API URL`: it must
 address the same origin and sit at or below its path. A request that would fall outside that (for example, one
 built from a malformed or hostile setting) is refused rather than sent. See `FhirRequestPolicy::isWithinBase()`
-for exactly what this does and does not cover.
+for exactly what this does and does not cover. Redirects, which could get round this, are refused by default (see
+"Redirects are no longer followed by default" above).
 - ***Circuit breaker for terminology server failures***
 After 3 consecutive *slow* failures - calls that consume most of the timeout before failing - the module stops
 calling the FHIR server for 60 seconds and returns no results immediately, then lets a trial request through to
@@ -185,6 +206,7 @@ The following site wide settings are available:
      * `https://snowstorm-fhir.snomedtools.org/fhir` is a test server hosted by snomed, it does not include LOINC or non-snomed code systems and valuesets. This means when selecting a valueset to use only the `SnomedCT Refset` and `SnomedCT isa implicit valueset` selection options will find a valueset.
      * `https://fhir.loinc.org` is a test server hosted by LOINC (see https://loinc.org/fhir/). This server uses basic authentication and only contains LOINC, not SNOMED CT or other valuesets.
   * `FHIR request timeout (seconds)` - the maximum time to wait both to *connect* to the FHIR server and to complete the entire request before giving up. Defaults to 10 seconds if left blank. Protects against both an unreachable/refusing host and one that accepts the connection and then stalls (see "Security and performance fixes" below). Increase it if the terminology server is slow; decrease it to fail faster.
+  * `Follow HTTP redirects from the terminology server` - off by default: a redirect from the FHIR server or token endpoint makes the request fail (the settings check names where it pointed), so every request stays on the URLs configured here. Prefer entering the URL the server redirects to; tick this only if that isn't possible. Redirects are never followed when PHP's curl extension is unavailable.
   * `SNOMEDCT Support` - when this checkbox is checked the search by 'SNOMED CT Refset' and 'SNOMED CT isa implicit valueset' will be made available.
   * `LOINC Support` - this dropdown controls the use of search by 'LOINC implicit answer set'. It options are
     *  `LOINC not available` - The search by 'LOINC implicit answer set' will not be available.

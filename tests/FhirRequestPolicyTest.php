@@ -377,8 +377,29 @@ final class FhirRequestPolicyTest extends TestCase
         foreach (['HTTP/1.1 302 Found', 'HTTP/1.0 301 Moved Permanently', 'HTTP/2 307'] as $status) {
             $this->assertTrue(FhirRequestPolicy::isRedirectResponse([$status, 'Location: https://elsewhere.test/']), $status);
         }
-        foreach ([['HTTP/1.1 200 OK'], ['HTTP/1.1 404 Not Found'], ['HTTP/1.1 3000 Odd'], [], ['Location: x']] as $headers) {
+        foreach ([['HTTP/1.1 200 OK'], ['HTTP/1.1 404 Not Found'], ['HTTP/1.1 3000 Odd'], [], ['Location: x'],
+                  ['HTTP/1.1 304 Not Modified'], ['HTTP/1.1 300 Multiple Choices', 'Location: x']] as $headers) {
             $this->assertFalse(FhirRequestPolicy::isRedirectResponse($headers), var_export($headers, true));
         }
+    }
+
+    public function testIsRedirectStatusIsOnlyTheStatusesWithSomewhereToGo(): void
+    {
+        foreach ([301, 302, 303, 307, '308'] as $status) {
+            $this->assertTrue(FhirRequestPolicy::isRedirectStatus($status), (string) $status);
+        }
+        foreach ([200, 300, 304, 305, 306, 309, 0, null, ''] as $status) {
+            $this->assertFalse(FhirRequestPolicy::isRedirectStatus($status), var_export($status, true));
+        }
+    }
+
+    public function testRedirectLocation(): void
+    {
+        $this->assertSame('https://elsewhere.test/fhir/metadata',
+            FhirRequestPolicy::redirectLocation(['HTTP/1.1 301 Moved', 'location:  https://elsewhere.test/fhir/metadata ']));
+        $this->assertSame('/second', FhirRequestPolicy::redirectLocation(['HTTP/1.1 302 Found', 'Location: /first', 'LOCATION: /second']));
+        $this->assertNull(FhirRequestPolicy::redirectLocation(['HTTP/1.1 302 Found', 'Content-Type: text/html']));
+        $this->assertNull(FhirRequestPolicy::redirectLocation(['HTTP/1.1 302 Found', 'Location:']));
+        $this->assertNull(FhirRequestPolicy::redirectLocation([]));
     }
 }

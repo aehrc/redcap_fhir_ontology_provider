@@ -331,6 +331,149 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         $this->assertContains('User-Agent: Redcap', $sentHeaders);
     }
 
+    // --- Redirects: refused unless "Follow HTTP redirects from the terminology server" is ticked ---
+
+    /** @return array<string, mixed> settings as the config dialog submits them */
+    private function settingsForCheck(array $overrides = []): array
+    {
+        return array_merge([
+            'fhir_api_url' => 'http://ts.example.test/fhir', 'authentication_type' => 'none',
+            'cc_token_endpoint' => '', 'cc_client_id' => '', 'cc_client_secret' => '',
+            'basic_user_id' => '', 'basic_user_password' => '',
+            'return_no_result' => false, 'no_result_label' => '', 'no_result_code' => '',
+        ], $overrides);
+    }
+
+    public function testByDefaultCurlIsToldNotToFollowRedirects(): void
+    {
+        // (never saved, as on a fresh install or an upgrade from 1.0.1)
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$response = 'ok';
+
+        $this->module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']);
+        $this->module->httpPost('https://ts.example.test/fhir/ValueSet/$expand', '{}', 'application/json', ['User-Agent: Redcap']);
+
+        foreach (FakeHttpTransport::$calls as $call) {
+            $this->assertFalse($call['follow_location'], $call['method']);
+            $this->assertNull($call['max_redirs'], $call['method']);
+        }
+        $this->assertCount(2, FakeHttpTransport::$calls);
+    }
+
+    public function testByDefaultARedirectIsAFailureAndRecordsWhereItPointed(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$response = '<html>Moved</html>';
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'http://user:pw@169.254.169.254/latest/meta-data/';
+
+        $this->assertFalse($this->module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']));
+        $this->assertSame('http://169.254.169.254/latest/meta-data/', $this->module->getLastRefusedRedirect(), 'credentials stripped');
+
+        FakeHttpTransport::$httpCode = 307;
+        $this->assertFalse($this->module->httpPost('https://ts.example.test/fhir/token', 'grant_type=client_credentials',
+            'application/x-www-form-urlencoded', ['User-Agent: Redcap']), 'a token endpoint redirect too');
+
+        FakeHttpTransport::$httpCode = 200;
+        $this->assertSame('<html>Moved</html>', $this->module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']));
+        $this->assertNull($this->module->getLastRefusedRedirect(), 'reset by the next call');
+    }
+
+    public function testA304IsNotTreatedAsARefusedRedirect(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 304;
+
+        $this->module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']);
+        $this->assertNull($this->module->getLastRefusedRedirect());
+    }
+
+    public function testWhenTickedCurlFollowsUpToTenRedirects(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        $this->module->systemSettings['fhir_follow_redirects'] = true;
+        FakeHttpTransport::$response = 'ok';
+
+        $this->assertSame('ok', $this->module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']));
+        $this->module->httpPost('https://ts.example.test/fhir/ValueSet/$expand', '{}', 'application/json', ['User-Agent: Redcap']);
+
+        foreach (FakeHttpTransport::$calls as $call) {
+            $this->assertTrue($call['follow_location'], $call['method']);
+            $this->assertSame(10, $call['max_redirs'], $call['method']);
+        }
+    }
+
+    public function testAStoredStringFalseDoesNotTurnOnRedirects(): void
+    {
+        $this->module->systemSettings['fhir_follow_redirects'] = 'false';
+        $this->assertFalse($this->module->getFollowRedirects());
+    }
+
+    public function testTheSettingsCheckNamesARefusedRedirectAndBothFixes(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 301;
+        FakeHttpTransport::$redirectUrl = 'https://ts.example.test/fhir/metadata';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("Failed to get metadata for fhir server at 'http://ts.example.test/fhir'", $errors);
+        $this->assertStringContainsString("redirected the request to 'https://ts.example.test/fhir/metadata'", $errors);
+        $this->assertStringContainsString('Enter the URL it redirects to', $errors);
+        $this->assertStringContainsString('Follow HTTP redirects from the terminology server', $errors);
+    }
+
+    public function testTheSettingsCheckEscapesTheRedirectTarget(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'https://evil.test/"><script>alert(1)</script>';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString('redirected the request to', $errors);
+        $this->assertStringNotContainsString('<script>', $errors);
+        $this->assertStringContainsString('&lt;script&gt;', $errors);
+    }
+
+    public function testTheSettingsCheckReportsARefusedTokenEndpointRedirect(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 307;
+        FakeHttpTransport::$redirectUrl = 'https://other.test/token';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'authentication_type' => 'cc', 'cc_token_endpoint' => 'https://auth.example.test/token',
+            'cc_client_id' => 'id', 'cc_client_secret' => 'secret',
+        ]));
+
+        $this->assertStringContainsString(
+            "Failed to get Authentication Token for fhir server at 'https://auth.example.test/token' - the server redirected the request to 'https://other.test/token'",
+            $errors);
+    }
+
+    public function testTheSettingsCheckUsesTheSubmittedSettingNotTheStoredOne(): void
+    {
+        // (stored: not ticked; the admin ticks it in this save)
+        FakeHttpTransport::$response = '{"resourceType":"CapabilityStatement"}';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['fhir_follow_redirects' => true]));
+
+        $this->assertStringNotContainsString('redirect', $errors);
+        $this->assertTrue(FakeHttpTransport::$calls[0]['follow_location']);
+
+        // ...and the other way round: stored ticked, unticked in this save
+        FakeHttpTransport::reset();
+        $this->module->systemSettings['fhir_follow_redirects'] = true;
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'https://ts.example.test/fhir/metadata';
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['fhir_follow_redirects' => false]));
+        $this->assertFalse(FakeHttpTransport::$calls[0]['follow_location']);
+        $this->assertStringContainsString('redirected the request to', $errors);
+    }
+
     public function testSearchOntologyReturnsConfiguredNoResultFallbackOnGenuineEmptyResult(): void
     {
         $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';

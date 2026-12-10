@@ -33,6 +33,13 @@ require_once __DIR__ . '/FhirRequestPolicy.php';
 
 class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule implements \OntologyProvider
 {
+    /**
+     * Where the latest httpGet()/httpPost() was redirected to when it refused to follow
+     * (credentials stripped; '' if the response named nowhere), else null - so validateSettings()
+     * can tell the admin. Reset at the start of every call.
+     */
+    private ?string $lastRefusedRedirect = null;
+
     public function __construct()
     {
         parent::__construct();
@@ -168,9 +175,11 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
             $authPassword = $settings['basic_user_password'];
             $headers[] = 'Authorization: Basic ' . base64_encode($authUser . ':' . $authPassword);
         }
-        $metadata = $this->httpGet($fhirUrl . '/metadata', $headers, $fhirUrl);
+        // (checked with the "Follow HTTP redirects" value being saved, not the stored one)
+        $followRedirects = FhirRequestPolicy::isTicked($settings['fhir_follow_redirects'] ?? null);
+        $metadata = $this->httpGet($fhirUrl . '/metadata', $headers, $fhirUrl, $followRedirects);
         if ($metadata === FALSE) {
-            $errors .= "Failed to get metadata for fhir server at '" . $fhirUrl . "'\n";
+            $errors .= "Failed to get metadata for fhir server at '" . $fhirUrl . "'" . $this->refusedRedirectAdvice() . "\n";
         }
         if ($authType === 'cc') {
             $authEndpoint = $settings['cc_token_endpoint'];
@@ -190,12 +199,13 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
                 // and host present, no dot-segment traversal, no stray credentials)
                 // on a value an admin just typed, but it is not a containment
                 // boundary check the way the other call sites use $baseOverride.
-                $response = $this->httpPost($authEndpoint, $params, 'application/x-www-form-urlencoded', $headers, $authEndpoint);
+                $response = $this->httpPost($authEndpoint, $params, 'application/x-www-form-urlencoded', $headers, $authEndpoint, $followRedirects);
                 if ($response === false) {
                     // $http_response_header is populated inside httpPost()'s own scope, not
                     // here, so it is never available at this call site - do not promise a
                     // response body this diagnostic can never show.
-                    $errors .= "Failed to get Authentication Token for fhir server at '" . $authEndpoint . "' - request failed or was refused\n";
+                    $errors .= "Failed to get Authentication Token for fhir server at '" . $authEndpoint . "' - "
+                        . ($this->lastRefusedRedirect !== null ? ltrim($this->refusedRedirectAdvice(), ' -') : 'request failed or was refused') . "\n";
                 } else {
                     // a false or unparseable response decodes to null, and array_key_exists(null)
                     // is a fatal TypeError on PHP 8
@@ -215,6 +225,24 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
         return $errors;
     }
 
+
+    /**
+     * For a settings-check error: if the latest request failed because a redirect was refused,
+     * where it pointed and how to fix it (starting " - "), else ''. The target comes from the
+     * remote server, so it is HTML-escaped.
+     */
+    private function refusedRedirectAdvice(): string
+    {
+        if ($this->lastRefusedRedirect === null) {
+            return '';
+        }
+        $where = $this->lastRefusedRedirect !== ''
+            ? " to '" . htmlspecialchars($this->lastRefusedRedirect, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . "'"
+            : '';
+        return " - the server redirected the request" . $where . ", and redirects are not followed."
+            . " Enter the URL it redirects to, or tick \"Follow HTTP redirects from the terminology server\""
+            . " (redirects are never followed without PHP's curl extension)";
+    }
 
     /**
      * return the name of the ontology service as it will be display on the service selection
@@ -959,6 +987,37 @@ EOD;
     }
 
     /**
+     * Whether requests follow HTTP redirects: only if the admin ticked "Follow HTTP redirects
+     * from the terminology server" (never saved = no), and never on the file_get_contents fallback.
+     */
+    public function getFollowRedirects(): bool
+    {
+        return FhirRequestPolicy::isTicked($this->getSystemSetting('fhir_follow_redirects'));
+    }
+
+    /**
+     * Where the latest httpGet()/httpPost() was redirected to, if it refused to follow
+     * ('' when the response named nowhere), else null.
+     */
+    public function getLastRefusedRedirect(): ?string
+    {
+        return $this->lastRefusedRedirect;
+    }
+
+    /**
+     * Record and log a redirect that wasn't followed, as a failed request.
+     *
+     * @param mixed $target where the response pointed (curl's redirect_url, or the Location header)
+     */
+    private function refuseRedirect(string $fromUrl, $target, string $why): void
+    {
+        $this->lastRefusedRedirect = (is_string($target) && $target !== '') ? $this->urlForLogging($target) : '';
+        error_log('FhirOntologyAutocompleteExternalModule: not following a redirect from ' . $this->urlForLogging($fromUrl)
+            . ' to ' . ($this->lastRefusedRedirect !== '' ? json_encode($this->lastRefusedRedirect, JSON_UNESCAPED_SLASHES) : '(no Location)')
+            . ' - ' . $why);
+    }
+
+    /**
      * True while the breaker is open, i.e. the FHIR server has failed repeatedly and
      * we should fail fast instead of dialing out again.
      *
@@ -1062,8 +1121,12 @@ EOD;
         return $result;
     }
 
-    public function httpGet($fullUrl, $headers, $baseOverride = null)
+    public function httpGet($fullUrl, $headers, $baseOverride = null, $followRedirectsOverride = null)
     {
+        // $followRedirectsOverride: validateSettings() checks with the "Follow HTTP redirects"
+        // value being submitted rather than the stored one, as $baseOverride does for the URL.
+        $this->lastRefusedRedirect = null;
+        $followRedirects = (null === $followRedirectsOverride) ? $this->getFollowRedirects() : (bool) $followRedirectsOverride;
         // getFhirServerUri() strips any trailing slash from the configured setting.
         // Callers validating a candidate URL that has not been saved yet (e.g.
         // validateSettings()) pass $baseOverride so the check runs against that
@@ -1079,7 +1142,7 @@ EOD;
             return false;
         }
         $timeout = $this->getFhirTimeout();
-        $curlResult = $this->curlGetWithTotalTimeout($fullUrl, $headers, $timeout);
+        $curlResult = $this->curlGetWithTotalTimeout($fullUrl, $headers, $timeout, $followRedirects);
         if ($curlResult !== null) {
             return $curlResult;
         }
@@ -1094,8 +1157,8 @@ EOD;
             foreach ($headers as $hvalue) {
                 $headerText .= $hvalue . "\r\n";
             }
-            // (no redirects: the stream wrapper would send the Authorization header on to wherever one
-            // points - curl, the usual path, follows them but (libcurl 7.58+) doesn't send it to another host)
+            // (never follows redirects, whatever fhir_follow_redirects says: the stream wrapper would
+            // send the Authorization header on to wherever one points)
             $http_array = array('method' => 'GET', 'header' => $headerText, 'timeout' => $timeout, 'follow_location' => 0);
             // If using a proxy
             if (!sameHostUrl($fullUrl) && PROXY_HOSTNAME != '') {
@@ -1115,7 +1178,8 @@ EOD;
             // (a redirect isn't followed - see above - so it's a failure, as curl's own 404/5xx are,
             // rather than an empty answer)
             if ($content !== false && FhirRequestPolicy::isRedirectResponse($http_response_header ?? [])) {
-                error_log('FhirOntologyAutocompleteExternalModule: not following a redirect from ' . $this->urlForLogging($fullUrl) . ' - configure the URL it points to');
+                $this->refuseRedirect($fullUrl, FhirRequestPolicy::redirectLocation($http_response_header ?? []),
+                    'configure the URL it points to (without the curl extension, redirects are never followed)');
                 $content = false;
             }
         } else {
@@ -1126,28 +1190,72 @@ EOD;
     }
 
     /**
+     * Core's own http_get()/http_post() follow up to 10 redirects; this module does that only
+     * when the admin ticks "Follow HTTP redirects from the terminology server". Otherwise a
+     * redirect is refused (see curlResult()), so FhirRequestPolicy::isWithinBase() - checked
+     * before the request - decides where every request goes.
+     *
+     * @param mixed $curl
+     */
+    private function setCurlRedirectOptions($curl, $followRedirects): void
+    {
+        curl_setopt($curl, CURLOPT_FOLLOWLOCATION, (bool) $followRedirects);
+        if ($followRedirects) {
+            curl_setopt($curl, CURLOPT_AUTOREFERER, true);
+            curl_setopt($curl, CURLOPT_MAXREDIRS, 10);
+        }
+    }
+
+    /**
+     * What a curl helper returns for a finished request - see curlGetWithTotalTimeout()'s
+     * docblock. A redirect that wasn't followed is a definite failure (false), recorded for
+     * validateSettings() and logged with where it pointed.
+     *
+     * @param mixed $response
+     * @param mixed $info curl_getinfo()'s array
+     * @return string|false|null
+     */
+    private function curlResult($fullUrl, $response, $info, $followRedirects)
+    {
+        $status = is_array($info) && isset($info['http_code']) ? (int) $info['http_code'] : 0;
+        if (!$followRedirects && FhirRequestPolicy::isRedirectStatus($status)) {
+            $this->refuseRedirect($fullUrl, $info['redirect_url'] ?? null,
+                'configure the URL it points to, or tick "Follow HTTP redirects from the terminology server"');
+            return false;
+        }
+        if ($status == 404 || $status == 407 || $status >= 500) {
+            return false;
+        }
+        if ($status != 0) {
+            return $response;
+        }
+        return null;
+    }
+
+    /**
      * This module's own copy of REDCap core's http_get()'s curl path (see
      * Config/init_functions.php), kept intentionally close to its option set,
-     * with one addition: CURLOPT_TIMEOUT, bounding the entire request rather than
-     * just the connect phase. Existing purely to close that one gap - if REDCap
-     * core's own curl handling changes, this module's copy does not follow it
-     * automatically and would need updating to match.
+     * with two differences: CURLOPT_TIMEOUT, bounding the entire request rather
+     * than just the connect phase; and redirects, which core always follows but
+     * this follows only when the admin has ticked "Follow HTTP redirects from the
+     * terminology server" (see setCurlRedirectOptions()). If REDCap core's own
+     * curl handling changes, this module's copy does not follow it automatically
+     * and would need updating to match.
      *
      * @return string|false|null Response body on success; false on a definite
-     *   failure (curl reported 404/407/5xx); null if curl is unavailable, or
+     *   failure (curl reported 404/407/5xx, or a redirect it was told not to
+     *   follow); null if curl is unavailable, or
      *   curl could not complete the request at all (http_code 0) - callers
      *   should fall back to something else in that case, matching core's own
      *   http_get()'s fallback to file_get_contents in exactly the same situation.
      */
-    private function curlGetWithTotalTimeout($fullUrl, $headers, $timeout)
+    private function curlGetWithTotalTimeout($fullUrl, $headers, $timeout, $followRedirects = false)
     {
         if (!function_exists('curl_init')) {
             return null;
         }
         $curl = curl_init();
-        curl_setopt($curl, CURLOPT_FOLLOWLOCATION, true);
-        curl_setopt($curl, CURLOPT_AUTOREFERER, true);
-        curl_setopt($curl, CURLOPT_MAXREDIRS, 10);
+        $this->setCurlRedirectOptions($curl, $followRedirects);
         curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, false);
         curl_setopt($curl, CURLOPT_VERBOSE, 0);
         curl_setopt($curl, CURLOPT_URL, $fullUrl);
@@ -1170,17 +1278,14 @@ EOD;
         $response = curl_exec($curl);
         $info = curl_getinfo($curl);
         curl_close($curl);
-        if (isset($info['http_code']) && ($info['http_code'] == 404 || $info['http_code'] == 407 || $info['http_code'] >= 500)) {
-            return false;
-        }
-        if (isset($info['http_code']) && $info['http_code'] != 0) {
-            return $response;
-        }
-        return null;
+        return $this->curlResult($fullUrl, $response, $info, $followRedirects);
     }
 
-    public function httpPost($fullUrl, $postData, $contentType, $headers, $baseOverride = null)
+    public function httpPost($fullUrl, $postData, $contentType, $headers, $baseOverride = null, $followRedirectsOverride = null)
     {
+        // $followRedirectsOverride: as httpGet()'s.
+        $this->lastRefusedRedirect = null;
+        $followRedirects = (null === $followRedirectsOverride) ? $this->getFollowRedirects() : (bool) $followRedirectsOverride;
         // The OAuth2 token endpoint is a different origin from the FHIR server by
         // design, so it is allowed on an exact match against its own setting.
         // Callers validating a candidate URL that has not been saved yet (e.g.
@@ -1205,7 +1310,7 @@ EOD;
             return false;
         }
         $timeout = $this->getFhirTimeout();
-        $curlResult = $this->curlPostWithTotalTimeout($fullUrl, $postData, $contentType, $headers, $timeout);
+        $curlResult = $this->curlPostWithTotalTimeout($fullUrl, $postData, $contentType, $headers, $timeout, $followRedirects);
         if ($curlResult !== null) {
             return $curlResult;
         }
@@ -1232,8 +1337,8 @@ EOD;
                 'header' => "Content-type: $contentType" . "\r\n" . $headerText . "Content-Length: " . strlen($param_string) . "\r\n",
                 'content' => $param_string,
                 'timeout' => $timeout,
-                // (no redirects: the stream wrapper would send the Authorization header on to wherever one
-                // points - curl, the usual path, follows them but (libcurl 7.58+) doesn't send it to another host)
+                // (never follows redirects, whatever fhir_follow_redirects says: the stream wrapper would
+                // send the Authorization header on to wherever one points)
                 'follow_location' => 0
             );
             // If using a proxy
@@ -1250,7 +1355,8 @@ EOD;
             // (a redirect isn't followed - see above - so it's a failure, as curl's own 404/5xx are,
             // rather than an empty answer)
             if ($content !== false && FhirRequestPolicy::isRedirectResponse($http_response_header ?? [])) {
-                error_log('FhirOntologyAutocompleteExternalModule: not following a redirect from ' . $this->urlForLogging($fullUrl) . ' - configure the URL it points to');
+                $this->refuseRedirect($fullUrl, FhirRequestPolicy::redirectLocation($http_response_header ?? []),
+                    'configure the URL it points to (without the curl extension, redirects are never followed)');
                 $content = false;
             }
 
@@ -1274,8 +1380,8 @@ EOD;
     /**
      * This module's own copy of REDCap core's http_post()'s curl path (see
      * Config/init_functions.php), kept intentionally close to its option set,
-     * with two differences: CURLOPT_TIMEOUT (see curlGetWithTotalTimeout()'s
-     * docblock - the same reasoning applies here), and building the final header
+     * with three differences: CURLOPT_TIMEOUT and redirects (see
+     * curlGetWithTotalTimeout()'s docblock - the same reasoning applies here), and building the final header
      * list once rather than in two passes. Core's own http_post() first sets
      * CURLOPT_HTTPHEADER for the content-type header (when not form-urlencoded),
      * then - if custom headers are also present - overwrites it entirely with
@@ -1288,7 +1394,7 @@ EOD;
      * @return string|false|null Same meaning as curlGetWithTotalTimeout()'s
      *   return value - see its docblock.
      */
-    private function curlPostWithTotalTimeout($fullUrl, $postData, $contentType, $headers, $timeout)
+    private function curlPostWithTotalTimeout($fullUrl, $postData, $contentType, $headers, $timeout, $followRedirects = false)
     {
         if (!function_exists('curl_init')) {
             return null;
@@ -1303,9 +1409,7 @@ EOD;
         $curl = curl_init();
         curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, false);
         curl_setopt($curl, CURLOPT_VERBOSE, 0);
-        curl_setopt($curl, CURLOPT_FOLLOWLOCATION, true);
-        curl_setopt($curl, CURLOPT_AUTOREFERER, true);
-        curl_setopt($curl, CURLOPT_MAXREDIRS, 10);
+        $this->setCurlRedirectOptions($curl, $followRedirects);
         curl_setopt($curl, CURLOPT_URL, $fullUrl);
         curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($curl, CURLOPT_CUSTOMREQUEST, 'POST');
@@ -1331,13 +1435,7 @@ EOD;
         $response = curl_exec($curl);
         $info = curl_getinfo($curl);
         curl_close($curl);
-        if (isset($info['http_code']) && ($info['http_code'] == 404 || $info['http_code'] == 407 || $info['http_code'] >= 500)) {
-            return false;
-        }
-        if (isset($info['http_code']) && $info['http_code'] != 0) {
-            return $response;
-        }
-        return null;
+        return $this->curlResult($fullUrl, $response, $info, $followRedirects);
     }
 
 
