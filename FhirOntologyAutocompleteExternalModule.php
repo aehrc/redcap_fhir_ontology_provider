@@ -1479,9 +1479,9 @@ EOD;
      * and would need updating to match.
      *
      * @return string|false|null Response body on success; false on a definite
-     *   failure (curl reported 404/407/5xx, or a redirect it was told not to
-     *   follow); null if curl is unavailable, or
-     *   curl could not complete the request at all (http_code 0) - callers
+     *   failure (a status of 400 or above, a redirect it was told not to follow,
+     *   a timeout, or a certificate that couldn't be verified); null if curl is
+     *   unavailable, or could not connect (http_code 0) - callers
      *   should fall back to something else in that case, matching core's own
      *   http_get()'s fallback to file_get_contents in exactly the same situation.
      */

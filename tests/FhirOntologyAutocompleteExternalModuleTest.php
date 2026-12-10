@@ -1714,4 +1714,18 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         restore_error_handler();
         $this->assertSame($before, $after);
     }
+
+    public function testEachRequestStartsWithoutTheLastOnesFailure(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 401;
+        $this->module->validateSettings($this->settingsForCheck());
+
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'https://ts.example.test/fhir/metadata';
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString('redirected the request', $errors);
+        $this->assertStringNotContainsString('HTTP 401', $errors);
+    }
 }
