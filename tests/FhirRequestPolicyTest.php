@@ -432,4 +432,33 @@ final class FhirRequestPolicyTest extends TestCase
         $this->assertSame('https://ts.test/fhir/metadata', FhirRequestPolicy::withoutQuery('https://ts.test/fhir/metadata?_format=json#x'));
         $this->assertSame('https://ts.test/fhir', FhirRequestPolicy::withoutQuery('https://ts.test/fhir'));
     }
+
+    public function testResponseStatus(): void
+    {
+        $this->assertSame(401, FhirRequestPolicy::responseStatus(['HTTP/1.1 401 Unauthorized', 'WWW-Authenticate: Bearer']));
+        $this->assertSame(200, FhirRequestPolicy::responseStatus(['HTTP/2 200']));
+        $this->assertNull(FhirRequestPolicy::responseStatus([]));
+        $this->assertNull(FhirRequestPolicy::responseStatus(['Location: x']));
+        $this->assertNull(FhirRequestPolicy::responseStatus(['HTTP/1.1 3000 Odd']));
+    }
+
+    public function testIsCertificateError(): void
+    {
+        foreach ([60, 51] as $errno) {
+            $this->assertTrue(FhirRequestPolicy::isCertificateError($errno), (string) $errno);
+        }
+        foreach ([0, 6, 7, 28, 35, 58, 77] as $errno) {
+            $this->assertFalse(FhirRequestPolicy::isCertificateError($errno), (string) $errno);
+        }
+        $this->assertTrue(FhirRequestPolicy::isCaBundleError(77));
+        $this->assertFalse(FhirRequestPolicy::isCaBundleError(60));
+    }
+
+    public function testIsCertificateWarning(): void
+    {
+        $this->assertTrue(FhirRequestPolicy::isCertificateWarning(['x', "SSL operation failed with code 1. OpenSSL Error messages:\nerror:0A000086:SSL routines::certificate verify failed"]));
+        $this->assertTrue(FhirRequestPolicy::isCertificateWarning(["file_get_contents(): Peer certificate CN=`*.badssl.com' did not match expected CN=`wrong.host.badssl.com'"]));
+        $this->assertFalse(FhirRequestPolicy::isCertificateWarning(['file_get_contents(): Failed to enable crypto', 'Failed to open stream: operation failed']));
+        $this->assertFalse(FhirRequestPolicy::isCertificateWarning([]));
+    }
 }
