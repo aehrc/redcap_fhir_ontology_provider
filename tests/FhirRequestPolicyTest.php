@@ -402,4 +402,30 @@ final class FhirRequestPolicyTest extends TestCase
         $this->assertNull(FhirRequestPolicy::redirectLocation(['HTTP/1.1 302 Found', 'Location:']));
         $this->assertNull(FhirRequestPolicy::redirectLocation([]));
     }
+
+    public function testIsTickedIsStrict(): void
+    {
+        foreach ([true, 1, '1', 'true'] as $value) {
+            $this->assertTrue(FhirRequestPolicy::isTicked($value), var_export($value, true));
+        }
+        foreach ([false, null, 0, '0', '', 'false', 'yes', [true]] as $value) {
+            $this->assertFalse(FhirRequestPolicy::isTicked($value), var_export($value, true));
+        }
+    }
+
+    public function testResolveLocation(): void
+    {
+        $from = 'http://ts.example.test:8080/fhir/metadata?x=1';
+        $this->assertSame('https://other.test/a', FhirRequestPolicy::resolveLocation('https://other.test/a', $from));
+        $this->assertSame('http://cdn.test/a', FhirRequestPolicy::resolveLocation('//cdn.test/a', $from));
+        $this->assertSame('http://ts.example.test:8080/r4/metadata', FhirRequestPolicy::resolveLocation('/r4/metadata', $from));
+        $this->assertSame('http://ts.example.test:8080/fhir/other', FhirRequestPolicy::resolveLocation('other', $from));
+        $this->assertNull(FhirRequestPolicy::resolveLocation('/r4', 'not a url'));
+    }
+
+    public function testWithoutQuery(): void
+    {
+        $this->assertSame('https://ts.test/fhir/metadata', FhirRequestPolicy::withoutQuery('https://ts.test/fhir/metadata?_format=json#x'));
+        $this->assertSame('https://ts.test/fhir', FhirRequestPolicy::withoutQuery('https://ts.test/fhir'));
+    }
 }

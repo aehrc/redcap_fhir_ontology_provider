@@ -1396,4 +1396,44 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         $this->assertSame('ok', $result);
         $this->assertCount(1, FakeHttpTransport::$calls);
     }
+
+    public function testTheSettingsCheckSuggestsTheTargetWithoutItsQueryString(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'https://ts.example.test/fhir/metadata?_format=json';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("redirected the request to 'https://ts.example.test/fhir',", $errors);
+    }
+
+    public function testARelativeLocationIsReportedAsAFullUrl(): void
+    {
+        $module = new class extends FhirOntologyAutocompleteExternalModule {
+            #[\Override]
+            public function httpGet($fullUrl, $headers, $baseOverride = null, $followRedirectsOverride = null)
+            {
+                $refuse = new \ReflectionMethod(FhirOntologyAutocompleteExternalModule::class, 'refuseRedirect');
+                $refuse->invoke($this, $fullUrl, '/r4/metadata', 'test', true);
+                return false;
+            }
+        };
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("redirected the request to 'http://ts.example.test/r4'", $errors);
+    }
+
+    public function testARedirectChainCurlCannotFinishIsReportedWhenFollowing(): void
+    {
+        // (following, but curl ends on a redirect: too many, a non-http(s) Location, or an unreachable target)
+        FakeHttpTransport::$response = false;
+        FakeHttpTransport::$httpCode = 302;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['fhir_follow_redirects' => true]));
+
+        $this->assertStringContainsString('redirects could not be followed to the end', $errors);
+        $this->assertStringNotContainsString('tick', $errors);
+    }
 }

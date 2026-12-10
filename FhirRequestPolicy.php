@@ -120,6 +120,37 @@ class FhirRequestPolicy
     }
 
     /**
+     * A redirect's Location made absolute against the URL that was requested: an absolute URL is
+     * returned as is, '//host/path' takes the request's scheme, '/path' its origin, and any other
+     * relative reference its directory. Null if the request URL can't be parsed.
+     */
+    public static function resolveLocation(string $location, string $requestUrl): ?string
+    {
+        if (preg_match('#^[a-z][a-z0-9+.-]*:#i', $location) === 1) {
+            return $location;
+        }
+        $base = parse_url($requestUrl);
+        if (!is_array($base) || !isset($base['scheme'], $base['host'])) {
+            return null;
+        }
+        if (strpos($location, '//') === 0) {
+            return $base['scheme'] . ':' . $location;
+        }
+        $origin = $base['scheme'] . '://' . $base['host'] . (isset($base['port']) ? ':' . $base['port'] : '');
+        if (strpos($location, '/') === 0) {
+            return $origin . $location;
+        }
+        $path = $base['path'] ?? '/';
+        return $origin . substr($path, 0, (int) strrpos($path, '/') + 1) . $location;
+    }
+
+    /** A URL without its query string and fragment. */
+    public static function withoutQuery(string $url): string
+    {
+        return preg_replace('/[?#].*$/s', '', $url) ?? $url;
+    }
+
+    /**
      * Where a stream-wrapper response's redirect points: its Location header (the last, if there
      * are several), or null if it has none.
      *

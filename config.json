@@ -40,7 +40,7 @@
     },
     {
       "key": "fhir_follow_redirects_info",
-      "name": "Off by default: if the FHIR server or token endpoint answers with a redirect, the request fails and the PHP error log says where it pointed. This keeps every request on the URLs configured here. If your server redirects (for example from http to https), the better fix is to enter the URL it redirects to. Tick this only if that isn't possible. Even when ticked, redirects are not followed if PHP's curl extension is unavailable, since the fallback would send the credentials on to wherever the redirect points.",
+      "name": "Off by default: if the FHIR server or token endpoint answers with a redirect, the request fails; saving these settings names where it pointed (at lookup time, the PHP error log does). This keeps every request on the URLs configured here. If your server redirects (for example from http to https), the better fix is to enter the URL it redirects to. Tick this only if that isn't possible. Even when ticked, redirects are not followed if PHP's curl extension is unavailable, since the fallback would send the credentials on to wherever the redirect points.",
       "type": "descriptive"
     },
     {

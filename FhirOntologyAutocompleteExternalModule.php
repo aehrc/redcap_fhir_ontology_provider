@@ -43,6 +43,9 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
     /** Whether $lastRefusedRedirect was refused by the file_get_contents fallback, which never follows. */
     private bool $lastRefusalByFallback = false;
 
+    /** Whether the latest request, following redirects, ended on one curl couldn't follow to the end. */
+    private bool $lastRedirectIncomplete = false;
+
     /** For the Online Designer when a lookup fails because a redirect was refused. */
     private const REFUSED_REDIRECT_MESSAGE = 'The terminology server redirected the request, and the module does not follow redirects. An administrator needs to check the FHIR API URL in the module settings.';
     private const NOT_RESPONDING_MESSAGE = 'The terminology server is not responding. Please try again shortly.';
@@ -211,8 +214,9 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
                     // $http_response_header is populated inside httpPost()'s own scope, not
                     // here, so it is never available at this call site - do not promise a
                     // response body this diagnostic can never show.
+                    $redirectAdvice = $this->refusedRedirectAdvice();
                     $errors .= "Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - "
-                        . ($this->lastRefusedRedirect !== null ? ltrim($this->refusedRedirectAdvice(), ' -') : 'request failed or was refused') . "\n";
+                        . ($redirectAdvice !== '' ? ltrim($redirectAdvice, ' -') : 'request failed or was refused') . "\n";
                 } else {
                     // a false or unparseable response decodes to null, and array_key_exists(null)
                     // is a fatal TypeError on PHP 8
@@ -241,10 +245,14 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
      */
     private function refusedRedirectAdvice(string $probeSuffix = ''): string
     {
+        if ($this->lastRedirectIncomplete) {
+            return " - the server's redirects could not be followed to the end (more than 10, to a URL that is not http"
+                . " or https, or to a server that did not answer). Enter the URL they end at";
+        }
         if ($this->lastRefusedRedirect === null) {
             return '';
         }
-        $target = $this->lastRefusedRedirect;
+        $target = FhirRequestPolicy::withoutQuery($this->lastRefusedRedirect);
         $suffixAt = strlen($target) - strlen($probeSuffix);
         if ($probeSuffix !== '' && $suffixAt > 0 && substr($target, $suffixAt) === $probeSuffix) {
             $target = substr($target, 0, $suffixAt);
@@ -1039,7 +1047,8 @@ EOD;
     private function refuseRedirect(string $fromUrl, $target, string $why, bool $byFallback = false): void
     {
         $this->lastRefusalByFallback = $byFallback;
-        $this->lastRefusedRedirect = (is_string($target) && $target !== '') ? $this->urlForLogging($target) : '';
+        $target = is_string($target) ? FhirRequestPolicy::resolveLocation($target, $fromUrl) : null;
+        $this->lastRefusedRedirect = ($target !== null && $target !== '') ? $this->urlForLogging($target) : '';
         error_log('FhirOntologyAutocompleteExternalModule: not following a redirect from ' . $this->urlForLogging($fromUrl)
             . ' to ' . ($this->lastRefusedRedirect !== '' ? json_encode($this->lastRefusedRedirect, JSON_UNESCAPED_SLASHES) : '(no Location)')
             . ' - ' . $why);
@@ -1154,6 +1163,8 @@ EOD;
         // $followRedirectsOverride: validateSettings() checks with the "Follow HTTP redirects"
         // value being submitted rather than the stored one, as $baseOverride does for the URL.
         $this->lastRefusedRedirect = null;
+        $this->lastRefusalByFallback = false;
+        $this->lastRedirectIncomplete = false;
         $followRedirects = (null === $followRedirectsOverride) ? $this->getFollowRedirects() : (bool) $followRedirectsOverride;
         // getFhirServerUri() strips any trailing slash from the configured setting.
         // Callers validating a candidate URL that has not been saved yet (e.g.
@@ -1258,9 +1269,17 @@ EOD;
     private function curlResult($fullUrl, $response, $info, $followRedirects)
     {
         $status = is_array($info) && isset($info['http_code']) ? (int) $info['http_code'] : 0;
-        if (!$followRedirects && FhirRequestPolicy::isRedirectStatus($status)) {
-            $this->refuseRedirect($fullUrl, $info['redirect_url'] ?? null,
-                'configure the URL it points to, or tick "Follow HTTP redirects from the terminology server"');
+        if (FhirRequestPolicy::isRedirectStatus($status)) {
+            if (!$followRedirects) {
+                $this->refuseRedirect($fullUrl, $info['redirect_url'] ?? null,
+                    'configure the URL it points to, or tick "Follow HTTP redirects from the terminology server"');
+                return false;
+            }
+            // (still a redirect after following: more than 10, to a scheme other than http/https, or
+            // somewhere curl couldn't reach)
+            $this->lastRedirectIncomplete = true;
+            error_log('FhirOntologyAutocompleteExternalModule: could not follow the redirects from ' . $this->urlForLogging($fullUrl)
+                . ' to the end (more than 10, to a URL that is not http or https, or to a server that did not answer)');
             return false;
         }
         if ($status == 404 || $status == 407 || $status >= 500) {
@@ -1325,6 +1344,8 @@ EOD;
     {
         // $followRedirectsOverride: as httpGet()'s.
         $this->lastRefusedRedirect = null;
+        $this->lastRefusalByFallback = false;
+        $this->lastRedirectIncomplete = false;
         $followRedirects = (null === $followRedirectsOverride) ? $this->getFollowRedirects() : (bool) $followRedirectsOverride;
         // The OAuth2 token endpoint is a different origin from the FHIR server by
         // design, so it is allowed on an exact match against its own setting.
