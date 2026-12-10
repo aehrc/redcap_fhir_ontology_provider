@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.2](https://github.com/aehrc/redcap_fhir_ontology_provider/compare/v1.0.1...v1.0.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* check TLS certificates and treat refused requests as failures ([#49](https://github.com/aehrc/redcap_fhir_ontology_provider/issues/49)) ([74a30a1](https://github.com/aehrc/redcap_fhir_ontology_provider/commit/74a30a1bd8512e4e8854294e60473caf56205fd2))
+* refuse an access token that could inject a header; adopt Psalm 7 ([#40](https://github.com/aehrc/redcap_fhir_ontology_provider/issues/40)) ([1e5b410](https://github.com/aehrc/redcap_fhir_ontology_provider/commit/1e5b4104f9c2764dc22ef0fc4a1c8f80a406b999))
+* refuse HTTP redirects unless an admin turns them on ([#48](https://github.com/aehrc/redcap_fhir_ontology_provider/issues/48)) ([5155c97](https://github.com/aehrc/redcap_fhir_ontology_provider/commit/5155c97deda895dde619856c5e2946fb2c1fc194))
+* replace a refused cached token, count a hanging token endpoint, keep the fallback's refusal body ([#50](https://github.com/aehrc/redcap_fhir_ontology_provider/issues/50)) ([c5d64b2](https://github.com/aehrc/redcap_fhir_ontology_provider/commit/c5d64b22dda6ba476c0b3dd383cd972a409c0c82))
+
 ## [1.0.1](https://github.com/aehrc/redcap_fhir_ontology_provider/compare/v1.0.0...v1.0.1) (2026-10-26)
 
 
