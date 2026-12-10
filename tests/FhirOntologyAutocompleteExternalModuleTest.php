@@ -1840,4 +1840,102 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         $result = $this->module->redcap_module_ajax('get-valueset-info', ['valueSet' => 'http://example.test/vs'], null);
         $this->assertStringEndsWith("The token endpoint's TLS certificate could not be verified.", $result['error']);
     }
+
+    private function captureLog(callable $run): string
+    {
+        $log = (string) tempnam(sys_get_temp_dir(), 'fhirlog');
+        $previous = (string) ini_get('error_log');
+        ini_set('error_log', $log);
+        try {
+            $run();
+            return (string) file_get_contents($log);
+        } finally {
+            ini_set('error_log', $previous);
+            @unlink($log);
+        }
+    }
+
+    private function ccSettings(): array
+    {
+        return $this->settingsForCheck(['authentication_type' => 'cc', 'cc_token_endpoint' => 'https://auth.example.test/token',
+            'cc_client_id' => 'id', 'cc_client_secret' => 'secret']);
+    }
+
+    public function testATokenEndpointsOauthErrorIsShownAndLogged(): void
+    {
+        FakeHttpTransport::$response = '{"error":"invalid_client","error_description":"Client <b>authentication</b> failed"}';
+        FakeHttpTransport::$httpCode = 401;
+
+        $errors = (string) $this->module->validateSettings($this->ccSettings());
+        $this->assertStringContainsString("Failed to get Authentication Token for fhir server at 'https://auth.example.test/token' - the server"
+            . ' answered HTTP 401 (check the authentication settings): invalid_client - Client &lt;b&gt;authentication&lt;/b&gt; failed', $errors);
+
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        $this->module->systemSettings['authentication_type'] = 'cc';
+        $this->module->systemSettings['cc_token_endpoint'] = 'https://ts.example.test/fhir/token';
+        $logged = $this->captureLog(fn () => $this->module->getAuthHeader());
+        $this->assertStringContainsString('Failed to negotiate auth token : https://ts.example.test/fhir/token answered HTTP 401: invalid_client', $logged);
+    }
+
+    public function testWhenTheTokenFailsTheProbesRefusalIsNotASecondError(): void
+    {
+        FakeHttpTransport::$response = '{"error":"invalid_client"}';
+        FakeHttpTransport::$httpCode = 401;
+
+        $errors = (string) $this->module->validateSettings($this->ccSettings());
+
+        $this->assertStringContainsString('Failed to get Authentication Token', $errors);
+        $this->assertStringNotContainsString('Failed to get metadata', $errors);
+    }
+
+    public function testARedirectTargetsQueryIsNotLogged(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 301;
+        FakeHttpTransport::$redirectUrl = 'https://other.example.test/fhir/ValueSet/$expand?url=x&filter=asthma';
+
+        $logged = $this->captureLog(fn () => $this->module->httpGet('https://ts.example.test/fhir/ValueSet/$expand?url=x&filter=asthma', []));
+
+        $this->assertStringContainsString('"https://other.example.test/fhir/ValueSet/$expand"', $logged);
+        $this->assertStringNotContainsString('asthma', $logged);
+    }
+
+    public function testATimeoutIsNamedByTheSettingsCheckAndDoesNotOutliveItsRequest(): void
+    {
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = CURLE_OPERATION_TIMEDOUT;
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+        $this->assertStringContainsString("Failed to get metadata for fhir server at 'http://ts.example.test/fhir' - no answer within 10 seconds", $errors);
+
+        FakeHttpTransport::$errno = 0;
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'https://ts.example.test/fhir/metadata';
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+        $this->assertStringContainsString('redirected the request', $errors);
+        $this->assertStringNotContainsString('no answer within', $errors);
+    }
+
+    public function testACertificateFailureAfterARedirectNamesTheRedirect(): void
+    {
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 60;
+        FakeHttpTransport::$redirectCount = 1;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['fhir_follow_redirects' => true]));
+
+        $this->assertStringContainsString('the TLS certificate of the server it led to could not be verified', $errors);
+        $this->assertStringNotContainsString('Skip TLS', $errors);
+    }
+
+    public function testAProxyRefusalNamesTheProxy(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 407;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString('the proxy refused the request (HTTP 407)', $errors);
+    }
 }
