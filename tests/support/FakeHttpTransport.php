@@ -106,6 +106,8 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
             'params' => $handle->options[CURLOPT_POSTFIELDS] ?? null,
             'follow_location' => $handle->options[CURLOPT_FOLLOWLOCATION] ?? null,
             'max_redirs' => $handle->options[CURLOPT_MAXREDIRS] ?? null,
+            'post_redir' => $handle->options[CURLOPT_POSTREDIR] ?? null,
+            'redir_protocols' => $handle->options[defined('CURLOPT_REDIR_PROTOCOLS_STR') ? CURLOPT_REDIR_PROTOCOLS_STR : CURLOPT_REDIR_PROTOCOLS] ?? null,
         ];
     }
 }

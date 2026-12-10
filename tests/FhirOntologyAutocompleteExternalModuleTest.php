@@ -401,7 +401,11 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         foreach (FakeHttpTransport::$calls as $call) {
             $this->assertTrue($call['follow_location'], $call['method']);
             $this->assertSame(10, $call['max_redirs'], $call['method']);
+            $this->assertSame(defined('CURLOPT_REDIR_PROTOCOLS_STR') ? 'http,https' : (CURLPROTO_HTTP | CURLPROTO_HTTPS),
+                $call['redir_protocols'], $call['method'] . ': http and https only');
         }
+        $this->assertNull(FakeHttpTransport::$calls[0]['post_redir'], 'GET');
+        $this->assertSame(CURL_REDIR_POST_ALL, FakeHttpTransport::$calls[1]['post_redir'], 'a POST keeps its body across a redirect');
     }
 
     public function testAStoredStringFalseDoesNotTurnOnRedirects(): void
@@ -419,9 +423,70 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         $errors = (string) $this->module->validateSettings($this->settingsForCheck());
 
         $this->assertStringContainsString("Failed to get metadata for fhir server at 'http://ts.example.test/fhir'", $errors);
-        $this->assertStringContainsString("redirected the request to 'https://ts.example.test/fhir/metadata'", $errors);
+        $this->assertStringContainsString("redirected the request to 'https://ts.example.test/fhir',", $errors,
+            'the URL to enter: /metadata, which the check added, taken off');
         $this->assertStringContainsString('Enter the URL it redirects to', $errors);
         $this->assertStringContainsString('Follow HTTP redirects from the terminology server', $errors);
+    }
+
+    public function testTheSettingsCheckDoesNotSayTickTheSettingWhenTheFallbackRefused(): void
+    {
+        // (curl can't complete the request; the file_get_contents fallback, which never follows, gets a 302)
+        $module = new class extends FhirOntologyAutocompleteExternalModule {
+            #[\Override]
+            public function httpGet($fullUrl, $headers, $baseOverride = null, $followRedirectsOverride = null)
+            {
+                $this->simulateFallbackRefusal($fullUrl);
+                return false;
+            }
+
+            public function simulateFallbackRefusal(string $fullUrl): void
+            {
+                $refuse = new \ReflectionMethod(FhirOntologyAutocompleteExternalModule::class, 'refuseRedirect');
+                $refuse->invoke($this, $fullUrl, 'https://ts.example.test/fhir/metadata', 'test', true);
+            }
+        };
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['fhir_follow_redirects' => true]));
+
+        $this->assertStringContainsString("redirected the request to 'https://ts.example.test/fhir'", $errors);
+        $this->assertStringContainsString("curl extension is unavailable or can't complete the request", $errors);
+        $this->assertStringNotContainsString('tick', $errors);
+    }
+
+    public function testTheSettingsCheckEscapesTheConfiguredUrlsItShows(): void
+    {
+        FakeHttpTransport::$response = false;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'fhir_api_url' => 'https://ts.example.test/fhir"><img src=x onerror=alert(1)>',
+            'authentication_type' => 'cc', 'cc_token_endpoint' => 'https://auth.example.test/token"><b>',
+            'cc_client_id' => 'id', 'cc_client_secret' => 'secret',
+        ]));
+
+        $this->assertStringContainsString('Failed to get metadata', $errors);
+        $this->assertStringContainsString('Failed to get Authentication Token', $errors);
+        $this->assertStringNotContainsString('<img', $errors);
+        $this->assertStringNotContainsString('<b>', $errors);
+    }
+
+    public function testAnOnlineDesignerLookupThatWasRedirectedSaysAnAdminIsNeeded(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'https://elsewhere.test/fhir/ValueSet';
+
+        $info = $this->module->getValueSetInfo('http://snomed.info/sct?fhir_vs');
+        $this->assertFalse($info);
+        $this->assertSame('The terminology server redirected the request, and the module does not follow redirects. An administrator needs to check the FHIR API URL in the module settings.',
+            (new \ReflectionMethod($this->module, 'lookupFailureMessage'))->invoke($this->module));
+
+        FakeHttpTransport::reset();
+        FakeHttpTransport::$response = false;
+        $this->module->getValueSetInfo('http://snomed.info/sct?fhir_vs');
+        $this->assertSame('The terminology server is not responding. Please try again shortly.',
+            (new \ReflectionMethod($this->module, 'lookupFailureMessage'))->invoke($this->module));
     }
 
     public function testTheSettingsCheckEscapesTheRedirectTarget(): void

@@ -40,6 +40,13 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
      */
     private ?string $lastRefusedRedirect = null;
 
+    /** Whether $lastRefusedRedirect was refused by the file_get_contents fallback, which never follows. */
+    private bool $lastRefusalByFallback = false;
+
+    /** For the Online Designer when a lookup fails because a redirect was refused. */
+    private const REFUSED_REDIRECT_MESSAGE = 'The terminology server redirected the request, and the module does not follow redirects. An administrator needs to check the FHIR API URL in the module settings.';
+    private const NOT_RESPONDING_MESSAGE = 'The terminology server is not responding. Please try again shortly.';
+
     public function __construct()
     {
         parent::__construct();
@@ -109,8 +116,8 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
             }
             $info = $this->getValueSetInfo($valueSet);
             if ($info === false) {
-                // Breaker open, or the server did not answer.
-                return ['error' => 'The terminology server is not responding. Please try again shortly.'];
+                // Breaker open, or the server did not answer (or redirected).
+                return ['error' => $this->lookupFailureMessage()];
             }
             $decoded = json_decode($info, true);
             if (!is_array($decoded)) {
@@ -179,7 +186,7 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
         $followRedirects = FhirRequestPolicy::isTicked($settings['fhir_follow_redirects'] ?? null);
         $metadata = $this->httpGet($fhirUrl . '/metadata', $headers, $fhirUrl, $followRedirects);
         if ($metadata === FALSE) {
-            $errors .= "Failed to get metadata for fhir server at '" . $fhirUrl . "'" . $this->refusedRedirectAdvice() . "\n";
+            $errors .= "Failed to get metadata for fhir server at '" . $this->forDialog($fhirUrl) . "'" . $this->refusedRedirectAdvice('/metadata') . "\n";
         }
         if ($authType === 'cc') {
             $authEndpoint = $settings['cc_token_endpoint'];
@@ -204,22 +211,22 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
                     // $http_response_header is populated inside httpPost()'s own scope, not
                     // here, so it is never available at this call site - do not promise a
                     // response body this diagnostic can never show.
-                    $errors .= "Failed to get Authentication Token for fhir server at '" . $authEndpoint . "' - "
+                    $errors .= "Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - "
                         . ($this->lastRefusedRedirect !== null ? ltrim($this->refusedRedirectAdvice(), ' -') : 'request failed or was refused') . "\n";
                 } else {
                     // a false or unparseable response decodes to null, and array_key_exists(null)
                     // is a fatal TypeError on PHP 8
                     $responseJson = is_string($response) ? json_decode($response, true) : null;
                     if (!is_array($responseJson)) {
-                        $errors .= "Failed to get Authentication Token for fhir server at '" . $authEndpoint . "' - no parseable response\n";
+                        $errors .= "Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - no parseable response\n";
                     } else if (!array_key_exists('access_token', $responseJson)) {
-                        $errors .= "Failed to get Authentication Token for fhir server at '" . $authEndpoint . "' - no access_token in the response: " . substr((string) json_encode($response, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), 0, 500) . "\n";
+                        $errors .= "Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - no access_token in the response: " . substr((string) json_encode($response, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), 0, 500) . "\n";
                     } else if (FhirRequestPolicy::bearerToken($responseJson['access_token']) === null) {
-                        $errors .= "The Authentication Token from '" . $authEndpoint . "' can't be sent in a header (it must be printable ASCII text with no spaces)\n";
+                        $errors .= "The Authentication Token from '" . $this->forDialog($authEndpoint) . "' can't be sent in a header (it must be printable ASCII text with no spaces)\n";
                     }
                 }
             } catch (\Exception $e) {
-                $errors .= "Failed to get Authentication Token for fhir server at '" . $authEndpoint . "' got exception $e\n";
+                $errors .= "Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' got exception: " . $this->forDialog($e->getMessage()) . "\n";
             }
         }
         return $errors;
@@ -228,20 +235,39 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
 
     /**
      * For a settings-check error: if the latest request failed because a redirect was refused,
-     * where it pointed and how to fix it (starting " - "), else ''. The target comes from the
-     * remote server, so it is HTML-escaped.
+     * where it pointed and how to fix it (starting " - "), else ''. $probeSuffix is the path the
+     * check added to the configured URL (e.g. '/metadata'): it is taken off the target, so the URL
+     * shown is the one to enter. The target comes from the remote server, so it is escaped.
      */
-    private function refusedRedirectAdvice(): string
+    private function refusedRedirectAdvice(string $probeSuffix = ''): string
     {
         if ($this->lastRefusedRedirect === null) {
             return '';
         }
-        $where = $this->lastRefusedRedirect !== ''
-            ? " to '" . htmlspecialchars($this->lastRefusedRedirect, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . "'"
-            : '';
-        return " - the server redirected the request" . $where . ", and redirects are not followed."
-            . " Enter the URL it redirects to, or tick \"Follow HTTP redirects from the terminology server\""
-            . " (redirects are never followed without PHP's curl extension)";
+        $target = $this->lastRefusedRedirect;
+        $suffixAt = strlen($target) - strlen($probeSuffix);
+        if ($probeSuffix !== '' && $suffixAt > 0 && substr($target, $suffixAt) === $probeSuffix) {
+            $target = substr($target, 0, $suffixAt);
+        }
+        $advice = " - the server redirected the request" . ($target !== '' ? " to '" . $this->forDialog($target) . "'" : '');
+        if ($this->lastRefusalByFallback) {
+            return $advice . ", and redirects are never followed when PHP's curl extension is unavailable or can't"
+                . " complete the request. Enter the URL it redirects to";
+        }
+        return $advice . ", and redirects are not followed. Enter the URL it redirects to (the better fix), or tick"
+            . " \"Follow HTTP redirects from the terminology server\"";
+    }
+
+    /** Text from a setting or a remote server, escaped for the settings dialog, which shows errors as HTML. */
+    private function forDialog($text): string
+    {
+        return htmlspecialchars((string) $text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    /** The Online Designer's error when a lookup failed: a refused redirect needs an admin, not a retry. */
+    private function lookupFailureMessage(): string
+    {
+        return $this->lastRefusedRedirect !== null ? self::REFUSED_REDIRECT_MESSAGE : self::NOT_RESPONDING_MESSAGE;
     }
 
     /**
@@ -906,7 +932,7 @@ EOD;
             // from "no matches" instead of returning a misleadingly successful
             // empty result (see getValueSetInfo(), which does the equivalent with
             // a false return).
-            return ['error' => 'The terminology server is not responding. Please try again shortly.'];
+            return ['error' => self::NOT_RESPONDING_MESSAGE];
         }
         $headers = ['User-Agent: Redcap'];
         $authHeader = $this->getAuthHeader();
@@ -923,7 +949,7 @@ EOD;
         }
         if ($result_json === false) {
             $this->recordFhirFailureIfSlow(microtime(true) - $startedAt);
-            return ['error' => 'The terminology server is not responding. Please try again shortly.'];
+            return ['error' => $this->lookupFailureMessage()];
         }
         $this->recordFhirSuccess();
         $result = $processFunction(json_decode($result_json, true));
@@ -947,6 +973,7 @@ EOD;
     {
         $params = ["url" => $valueSet, "count" => 10];
         $fullUrl = $this->getFhirServerUri() . '/ValueSet/$expand?' . http_build_query($params);
+        $this->lastRefusedRedirect = null; // (so a breaker-open false isn't read as an earlier call's redirect)
         if ($this->isCircuitOpen()) {
             // Server has failed repeatedly - fail fast. false tells the service
             // layer to emit a 502 rather than a misleading empty success.
@@ -1009,8 +1036,9 @@ EOD;
      *
      * @param mixed $target where the response pointed (curl's redirect_url, or the Location header)
      */
-    private function refuseRedirect(string $fromUrl, $target, string $why): void
+    private function refuseRedirect(string $fromUrl, $target, string $why, bool $byFallback = false): void
     {
+        $this->lastRefusalByFallback = $byFallback;
         $this->lastRefusedRedirect = (is_string($target) && $target !== '') ? $this->urlForLogging($target) : '';
         error_log('FhirOntologyAutocompleteExternalModule: not following a redirect from ' . $this->urlForLogging($fromUrl)
             . ' to ' . ($this->lastRefusedRedirect !== '' ? json_encode($this->lastRefusedRedirect, JSON_UNESCAPED_SLASHES) : '(no Location)')
@@ -1179,7 +1207,8 @@ EOD;
             // rather than an empty answer)
             if ($content !== false && FhirRequestPolicy::isRedirectResponse($http_response_header ?? [])) {
                 $this->refuseRedirect($fullUrl, FhirRequestPolicy::redirectLocation($http_response_header ?? []),
-                    'configure the URL it points to (without the curl extension, redirects are never followed)');
+                    'configure the URL it points to (the file_get_contents fallback, used when curl is unavailable or'
+                    . ' cannot complete the request, never follows redirects)', true);
                 $content = false;
             }
         } else {
@@ -1197,12 +1226,23 @@ EOD;
      *
      * @param mixed $curl
      */
-    private function setCurlRedirectOptions($curl, $followRedirects): void
+    private function setCurlRedirectOptions($curl, $followRedirects, bool $isPost = false): void
     {
         curl_setopt($curl, CURLOPT_FOLLOWLOCATION, (bool) $followRedirects);
         if ($followRedirects) {
             curl_setopt($curl, CURLOPT_AUTOREFERER, true);
             curl_setopt($curl, CURLOPT_MAXREDIRS, 10);
+            // (http and https only - not ftp, which libcurl would otherwise follow too)
+            if (defined('CURLOPT_REDIR_PROTOCOLS_STR')) {
+                curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS_STR, 'http,https');
+            } else {
+                curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+            }
+            if ($isPost) {
+                // (a POST stays a POST, body and all: on a 301/302/303 libcurl would otherwise drop the
+                // body but keep CURLOPT_CUSTOMREQUEST's POST, so a token request would arrive empty)
+                curl_setopt($curl, CURLOPT_POSTREDIR, CURL_REDIR_POST_ALL);
+            }
         }
     }
 
@@ -1356,7 +1396,8 @@ EOD;
             // rather than an empty answer)
             if ($content !== false && FhirRequestPolicy::isRedirectResponse($http_response_header ?? [])) {
                 $this->refuseRedirect($fullUrl, FhirRequestPolicy::redirectLocation($http_response_header ?? []),
-                    'configure the URL it points to (without the curl extension, redirects are never followed)');
+                    'configure the URL it points to (the file_get_contents fallback, used when curl is unavailable or'
+                    . ' cannot complete the request, never follows redirects)', true);
                 $content = false;
             }
 
@@ -1409,7 +1450,7 @@ EOD;
         $curl = curl_init();
         curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, false);
         curl_setopt($curl, CURLOPT_VERBOSE, 0);
-        $this->setCurlRedirectOptions($curl, $followRedirects);
+        $this->setCurlRedirectOptions($curl, $followRedirects, true);
         curl_setopt($curl, CURLOPT_URL, $fullUrl);
         curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($curl, CURLOPT_CUSTOMREQUEST, 'POST');

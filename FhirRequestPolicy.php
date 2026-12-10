@@ -95,14 +95,15 @@ class FhirRequestPolicy
     }
 
     /**
-     * Whether an HTTP status is a redirect with a Location to follow: 301, 302, 303, 307 or 308.
-     * (300 Multiple Choices and 304 Not Modified are 3xx too, but there's nowhere to be sent on to.)
+     * Whether an HTTP status is a redirect: any 3xx but 304 Not Modified, which sends you nowhere.
+     * (libcurl follows a Location on any of them, 300 Multiple Choices included.)
      *
      * @param mixed $status
      */
     public static function isRedirectStatus($status): bool
     {
-        return in_array((int) $status, [301, 302, 303, 307, 308], true);
+        $status = (int) $status;
+        return $status >= 300 && $status <= 399 && $status !== 304;
     }
 
     /**

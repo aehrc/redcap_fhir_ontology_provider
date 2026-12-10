@@ -374,21 +374,21 @@ final class FhirRequestPolicyTest extends TestCase
 
     public function testIsRedirectResponse(): void
     {
-        foreach (['HTTP/1.1 302 Found', 'HTTP/1.0 301 Moved Permanently', 'HTTP/2 307'] as $status) {
+        foreach (['HTTP/1.1 302 Found', 'HTTP/1.0 301 Moved Permanently', 'HTTP/2 307', 'HTTP/1.1 300 Multiple Choices'] as $status) {
             $this->assertTrue(FhirRequestPolicy::isRedirectResponse([$status, 'Location: https://elsewhere.test/']), $status);
         }
         foreach ([['HTTP/1.1 200 OK'], ['HTTP/1.1 404 Not Found'], ['HTTP/1.1 3000 Odd'], [], ['Location: x'],
-                  ['HTTP/1.1 304 Not Modified'], ['HTTP/1.1 300 Multiple Choices', 'Location: x']] as $headers) {
+                  ['HTTP/1.1 304 Not Modified']] as $headers) {
             $this->assertFalse(FhirRequestPolicy::isRedirectResponse($headers), var_export($headers, true));
         }
     }
 
-    public function testIsRedirectStatusIsOnlyTheStatusesWithSomewhereToGo(): void
+    public function testIsRedirectStatusIsAny3xxBut304(): void
     {
-        foreach ([301, 302, 303, 307, '308'] as $status) {
+        foreach ([300, 301, 302, 303, 305, 307, '308', 399] as $status) {
             $this->assertTrue(FhirRequestPolicy::isRedirectStatus($status), (string) $status);
         }
-        foreach ([200, 300, 304, 305, 306, 309, 0, null, ''] as $status) {
+        foreach ([200, 299, 304, 400, 0, null, ''] as $status) {
             $this->assertFalse(FhirRequestPolicy::isRedirectStatus($status), var_export($status, true));
         }
     }
