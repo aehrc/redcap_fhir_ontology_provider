@@ -29,12 +29,20 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
         /** curl_getinfo()'s redirect_url: where an unfollowed redirect pointed. */
         public static string $redirectUrl = '';
 
+        /** curl_getinfo()'s redirect_count: how many redirects curl followed. */
+        public static int $redirectCount = 0;
+
+        /** curl_errno(): e.g. CURLE_OPERATION_TIMEDOUT or 60 (certificate) with an http_code of 0. */
+        public static int $errno = 0;
+
         public static function reset(): void
         {
             self::$calls = [];
             self::$response = false;
             self::$httpCode = 200;
             self::$redirectUrl = '';
+            self::$redirectCount = 0;
+            self::$errno = 0;
         }
     }
 
@@ -83,11 +91,13 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
         // FakeHttpTransport::$response = false to simulate a failed call instead
         // (matches the old http_get()/http_post() fakes' behavior exactly, so no
         // other test needed to change for this).
-        return ['http_code' => FakeHttpTransport::$httpCode, 'redirect_url' => FakeHttpTransport::$redirectUrl];
+        return ['http_code' => FakeHttpTransport::$httpCode, 'redirect_url' => FakeHttpTransport::$redirectUrl,
+            'redirect_count' => FakeHttpTransport::$redirectCount];
     }
 
-    function curl_close($handle)
+    function curl_errno($handle)
     {
+        return FakeHttpTransport::$errno;
     }
 
     function sameHostUrl($url)
@@ -107,6 +117,10 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
             'follow_location' => $handle->options[CURLOPT_FOLLOWLOCATION] ?? null,
             'max_redirs' => $handle->options[CURLOPT_MAXREDIRS] ?? null,
             'post_redir' => $handle->options[CURLOPT_POSTREDIR] ?? null,
+            'post' => $handle->options[CURLOPT_POST] ?? null,
+            'custom_request' => $handle->options[CURLOPT_CUSTOMREQUEST] ?? null,
+            'verify_peer' => $handle->options[CURLOPT_SSL_VERIFYPEER] ?? null,
+            'verify_host' => $handle->options[CURLOPT_SSL_VERIFYHOST] ?? null,
             'redir_protocols' => $handle->options[defined('CURLOPT_REDIR_PROTOCOLS_STR') ? CURLOPT_REDIR_PROTOCOLS_STR : CURLOPT_REDIR_PROTOCOLS] ?? null,
         ];
     }

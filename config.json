@@ -44,6 +44,16 @@
       "type": "descriptive"
     },
     {
+      "key": "fhir_skip_tls_verify",
+      "name": "Skip TLS certificate checks for the terminology server and token endpoint",
+      "type": "checkbox"
+    },
+    {
+      "key": "fhir_skip_tls_verify_info",
+      "name": "Off by default: the module checks the TLS certificate of the FHIR server and token endpoint, so nobody between REDCap and them can read the credentials or change the answers. If a certificate can't be verified (self-signed, from an internal certificate authority, expired, or for another host name), the request fails, and saving these settings says so. The better fixes are a certificate from a public certificate authority, or adding your certificate authority to PHP's CA bundle (curl.cainfo / openssl.cafile). Tick this only if neither is possible.",
+      "type": "descriptive"
+    },
+    {
       "key": "snomed_support_info",
       "name": "Does the FHIR server support implicit SNOMEDCT valuesets?",
       "type": "descriptive"

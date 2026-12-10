@@ -27,6 +27,39 @@ behind a proxy server.
 
 In version 0.4 of this module, limited support for @HIDECHOICE was added.
 
+### TLS certificates are now checked
+
+- ***Upgrade note: if your terminology server or token endpoint has a self-signed or internal certificate, lookups stop until you act***
+Before this change the module, like REDCap core, accepted any TLS certificate: expired, self-signed, or for another
+host. Now it checks the certificate and its host name, on the curl path and on the `file_get_contents` fallback,
+unless the new `Skip TLS certificate checks for the terminology server and token endpoint` setting is ticked.
+Saving the module settings says when a certificate couldn't be verified; at lookup time the PHP error log does, and
+the Online Designer says an administrator is needed. The better fixes are a certificate from a public certificate
+authority, or adding your certificate authority to PHP's CA bundle (`curl.cainfo` and `openssl.cafile` in
+`php.ini`). Tick the setting only if neither is possible.
+- ***Why***
+Without the check, anyone on the network path to the terminology server or token endpoint could present their own
+certificate, receive the client secret and Bearer tokens, and answer lookups with codes of their choosing.
+
+### Refused requests, timeouts and tokens
+
+- ***Any HTTP status of 400 or above is now a failure***
+Before, only 404, 407 and 5xx were, so a 401 from `/metadata` passed the settings check, and a 400/401/403 answer
+to a lookup was read as a result (an empty one). Now the settings check names the status, and the Online Designer
+says the server refused the request.
+- ***No lookup without the token it needs***
+With OAuth2 Client Credentials configured, a lookup used to be sent without a token when none could be obtained.
+Now it isn't sent, and the Online Designer says an access token couldn't be obtained.
+- ***A request that runs out of time isn't sent again***
+When curl gave up at the timeout, the module used to send the same request again through the `file_get_contents`
+fallback, doubling the wait (and repeating token requests). Now the fallback is only used when curl is unavailable
+or can't connect.
+- ***A token endpoint that answers 303 gets a GET***
+With redirects followed, a POST keeps its method and body across a 301 or 302 (and a 307 or 308), and becomes a GET
+after a 303, as HTTP defines.
+- ***Settings errors show URLs as they are***
+REDCap shows the settings check's errors as plain text, so a URL's `&` no longer reads `&amp;`.
+
 ### Redirects are no longer followed by default
 
 - ***Upgrade note: if your terminology server or token endpoint redirects, lookups stop until you act***
@@ -110,11 +143,9 @@ CSRF internally rather than the module managing a raw page URL and token by hand
 - ***Credential fields now masked in the configuration page***
 Both the Basic Auth password and the OAuth2 client secret now render masked in the module configuration page,
 instead of being displayed in plain text.
-- ***The stored credentials do NOT migrate***
-Changing a setting's type does not migrate the value already stored for it. Both the Basic Auth password and the
-OAuth2 client secret must be re-entered immediately after upgrading, or FHIR lookups will start failing. This
-failure is silent: the lookup fails and the dropdown comes back empty, with no error shown to the user. This is why
-both credentials must be re-entered immediately after upgrading.
+- ***The stored credentials are kept***
+Only the field's type changed: the value already stored is kept, and the configuration page shows it masked. Nothing
+needs to be re-entered after upgrading. (An earlier version of these notes said otherwise; it was wrong.)
 - ***Masking is display only - it does NOT encrypt the value at rest***
 This change only masks the value shown in the configuration page. It does not encrypt the value in storage. The
 External Modules documentation states that values saved with a password setting are still stored as plain text.
@@ -207,6 +238,7 @@ The following site wide settings are available:
      * `https://fhir.loinc.org` is a test server hosted by LOINC (see https://loinc.org/fhir/). This server uses basic authentication and only contains LOINC, not SNOMED CT or other valuesets.
   * `FHIR request timeout (seconds)` - the maximum time to wait both to *connect* to the FHIR server and to complete the entire request before giving up. Defaults to 10 seconds if left blank. Protects against both an unreachable/refusing host and one that accepts the connection and then stalls (see "Security and performance fixes" below). Increase it if the terminology server is slow; decrease it to fail faster.
   * `Follow HTTP redirects from the terminology server` - off by default: a redirect from the FHIR server or token endpoint makes the request fail (the settings check names where it pointed), so every request stays on the URLs configured here. Prefer entering the URL the server redirects to; tick this only if that isn't possible. Redirects are never followed when PHP's curl extension is unavailable.
+  * `Skip TLS certificate checks for the terminology server and token endpoint` - off by default: the module checks the TLS certificate of the FHIR server and token endpoint, and a request to a server whose certificate can't be verified fails (the settings check says so). Prefer a certificate from a public certificate authority, or adding your certificate authority to PHP's CA bundle (`curl.cainfo` / `openssl.cafile`); tick this only if neither is possible.
   * `SNOMEDCT Support` - when this checkbox is checked the search by 'SNOMED CT Refset' and 'SNOMED CT isa implicit valueset' will be made available.
   * `LOINC Support` - this dropdown controls the use of search by 'LOINC implicit answer set'. It options are
     *  `LOINC not available` - The search by 'LOINC implicit answer set' will not be available.

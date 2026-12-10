@@ -107,6 +107,48 @@ class FhirRequestPolicy
     }
 
     /**
+     * The status of a stream-wrapper response (from its first header line), or null if there is none.
+     *
+     * @param array<int, string> $responseHeaders
+     */
+    public static function responseStatus(array $responseHeaders): ?int
+    {
+        if (!isset($responseHeaders[0]) || preg_match('#^HTTP/\S+\s+(\d{3})\b#', (string) $responseHeaders[0], $m) !== 1) {
+            return null;
+        }
+        return (int) $m[1];
+    }
+
+    /**
+     * Whether a curl error number means the server's TLS certificate couldn't be verified:
+     * CURLE_PEER_FAILED_VERIFICATION (60, which absorbed CURLE_SSL_CACERT), its old number 51, or
+     * CURLE_SSL_CACERT_BADFILE (77, no usable CA bundle).
+     */
+    public static function isCertificateError(int $errno): bool
+    {
+        return $errno === 60 || $errno === 51 || $errno === 77;
+    }
+
+    /**
+     * Whether the stream wrapper's warnings say the server's TLS certificate couldn't be verified:
+     * OpenSSL's "certificate verify failed" (untrusted, self-signed, expired), or PHP's own host name
+     * check ("Peer certificate CN=... did not match expected CN=..."). Not "Failed to enable crypto"
+     * on its own, which any failed handshake gives.
+     *
+     * @param array<int, string> $warnings
+     */
+    public static function isCertificateWarning(array $warnings): bool
+    {
+        foreach ($warnings as $warning) {
+            if (stripos($warning, 'certificate verify failed') !== false
+                || preg_match('/Peer certificate .* did not match expected/i', $warning) === 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether a stream-wrapper response (its $http_response_header lines) is a redirect - which
      * the file_get_contents fallback doesn't follow, since the Authorization header would go with it.
      *
@@ -114,9 +156,8 @@ class FhirRequestPolicy
      */
     public static function isRedirectResponse(array $responseHeaders): bool
     {
-        return isset($responseHeaders[0])
-            && preg_match('#^HTTP/\S+\s+(\d{3})\b#', (string) $responseHeaders[0], $m) === 1
-            && self::isRedirectStatus($m[1]);
+        $status = self::responseStatus($responseHeaders);
+        return $status !== null && self::isRedirectStatus($status);
     }
 
     /**

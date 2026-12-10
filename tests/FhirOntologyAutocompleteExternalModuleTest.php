@@ -405,7 +405,8 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
                 $call['redir_protocols'], $call['method'] . ': http and https only');
         }
         $this->assertNull(FakeHttpTransport::$calls[0]['post_redir'], 'GET');
-        $this->assertSame(CURL_REDIR_POST_ALL, FakeHttpTransport::$calls[1]['post_redir'], 'a POST keeps its body across a redirect');
+        $this->assertSame(CURL_REDIR_POST_301 | CURL_REDIR_POST_302, FakeHttpTransport::$calls[1]['post_redir'],
+            'a POST keeps its body across a 301 or 302 (a 303 becomes a GET)');
     }
 
     public function testAStoredStringFalseDoesNotTurnOnRedirects(): void
@@ -1435,5 +1436,282 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
 
         $this->assertStringContainsString('redirects could not be followed to the end', $errors);
         $this->assertStringNotContainsString('tick', $errors);
+    }
+
+    // --- TLS certificate checks, refusals, timeouts, tokens -----------------
+
+    /** A module whose fallback requests are recorded, not made. */
+    private function moduleWithFakeFallback(): FhirOntologyAutocompleteExternalModule
+    {
+        return new class extends FhirOntologyAutocompleteExternalModule {
+            /** @var list<array{url: string, context: array<string, array<string, mixed>>}> */
+            public array $streamRequests = [];
+
+            /** @var array{0: string|false, 1: list<string>, 2: list<string>} */
+            public array $streamResponse = [false, [], []];
+
+            #[\Override]
+            protected function streamRequest(string $fullUrl, array $context): array
+            {
+                $this->streamRequests[] = ['url' => $fullUrl, 'context' => $context];
+                return $this->streamResponse;
+            }
+
+            /** @return array{0: string|false, 1: list<string>, 2: list<string>} */
+            public function realStreamRequest(string $fullUrl): array
+            {
+                return parent::streamRequest($fullUrl, ['http' => ['timeout' => 1]]);
+            }
+        };
+    }
+
+    public function testByDefaultCurlChecksTheCertificateAndHostName(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$response = 'ok';
+
+        $this->module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']);
+        $this->module->httpPost('https://ts.example.test/fhir/ValueSet/$expand', '{}', 'application/json', ['User-Agent: Redcap']);
+
+        foreach (FakeHttpTransport::$calls as $call) {
+            $this->assertTrue($call['verify_peer'], $call['method']);
+            $this->assertSame(2, $call['verify_host'], $call['method']);
+        }
+        $this->assertCount(2, FakeHttpTransport::$calls);
+    }
+
+    public function testWhenSkipIsTickedCurlDoesNotCheckTheCertificate(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        $this->module->systemSettings['fhir_skip_tls_verify'] = true;
+        FakeHttpTransport::$response = 'ok';
+
+        $this->module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']);
+
+        $this->assertFalse(FakeHttpTransport::$calls[0]['verify_peer']);
+        $this->assertSame(0, FakeHttpTransport::$calls[0]['verify_host']);
+    }
+
+    public function testAStoredStringFalseDoesNotSkipTheCertificateCheck(): void
+    {
+        $this->module->systemSettings['fhir_skip_tls_verify'] = 'false';
+        $this->assertFalse($this->module->getSkipTlsVerify());
+    }
+
+    public function testTheFallbackChecksTheCertificateUnlessSkipped(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        $module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$httpCode = 0;
+        $module->streamResponse = ['ok', ['HTTP/1.1 200 OK'], []];
+
+        $this->assertSame('ok', $module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']));
+        $this->assertSame(['verify_peer' => true, 'verify_peer_name' => true], $module->streamRequests[0]['context']['ssl']);
+        $this->assertSame(0, $module->streamRequests[0]['context']['http']['follow_location']);
+
+        $module->systemSettings['fhir_skip_tls_verify'] = true;
+        $module->httpPost('https://ts.example.test/fhir/ValueSet/$expand', '{}', 'application/json', ['User-Agent: Redcap']);
+        $this->assertSame(['verify_peer' => false, 'verify_peer_name' => false], $module->streamRequests[1]['context']['ssl']);
+    }
+
+    public function testACertificateFailureIsNotRetriedOnTheFallbackAndTheSettingsCheckExplainsIt(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 60;
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['fhir_api_url' => 'https://ts.example.test/fhir']));
+
+        $this->assertSame([], $module->streamRequests, 'not sent again on the fallback');
+        $this->assertStringContainsString("Failed to get metadata for fhir server at 'https://ts.example.test/fhir' - the server's TLS"
+            . ' certificate could not be verified', $errors);
+        $this->assertStringContainsString("PHP's CA bundle", $errors);
+        $this->assertStringContainsString('Skip TLS certificate checks for the terminology server and token endpoint', $errors);
+    }
+
+    public function testTheSettingsCheckUsesTheSubmittedSkipSetting(): void
+    {
+        FakeHttpTransport::$response = '{}';
+
+        $this->module->validateSettings($this->settingsForCheck(['fhir_skip_tls_verify' => true]));
+        $this->assertFalse(FakeHttpTransport::$calls[0]['verify_peer'], 'the value being saved');
+        $this->assertFalse($this->module->getSkipTlsVerify(), 'and only for the check');
+    }
+
+    public function testAFallbackCertificateFailureIsRecognised(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        $module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$httpCode = 0;
+        // (the warnings PHP 8.3 gives for a self-signed certificate: the last one doesn't name it)
+        $module->streamResponse = [false, [], [
+            "file_get_contents(): SSL operation failed with code 1. OpenSSL Error messages:\nerror:0A000086:SSL routines::certificate verify failed",
+            'file_get_contents(): Failed to enable crypto',
+            'file_get_contents(https://ts.example.test/fhir/ValueSet/$expand): Failed to open stream: operation failed',
+        ]];
+
+        $result = $module->redcap_module_ajax('get-valueset-info', ['valueSet' => 'http://example.test/vs'], null);
+
+        $this->assertSame("The terminology server's TLS certificate could not be verified. An administrator needs to check the module settings.",
+            $result['error']);
+    }
+
+    public function testARefusalIsAFailureNamedByTheSettingsCheck(): void
+    {
+        FakeHttpTransport::$response = '{"resourceType":"OperationOutcome"}';
+        FakeHttpTransport::$httpCode = 401;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("Failed to get metadata for fhir server at 'http://ts.example.test/fhir' - the server answered"
+            . ' HTTP 401 (check the authentication settings)', $errors);
+    }
+
+    public function testEveryStatusFrom400IsAFailure(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$response = '{"resourceType":"OperationOutcome"}';
+        foreach ([400, 401, 403, 404, 407, 410, 422, 500, 503] as $status) {
+            FakeHttpTransport::$httpCode = $status;
+            $this->assertFalse($this->module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']), (string) $status);
+        }
+        FakeHttpTransport::$httpCode = 399;
+        $this->assertFalse($this->module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']), 'a redirect');
+        FakeHttpTransport::$httpCode = 299;
+        $this->assertSame('{"resourceType":"OperationOutcome"}', $this->module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']));
+    }
+
+    public function testAnOnlineDesignerLookupThatWasRefusedSaysSo(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$response = '{"resourceType":"OperationOutcome"}';
+        FakeHttpTransport::$httpCode = 403;
+
+        $result = $this->module->redcap_module_ajax('get-valueset-info', ['valueSet' => 'http://example.test/vs'], null);
+
+        $this->assertSame('The terminology server refused the request (HTTP 403). An administrator needs to check the module settings.',
+            $result['error']);
+    }
+
+    public function testAFallbackRefusalIsRecordedAndNotReadFromItsHeaders(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        $module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$httpCode = 0;
+        $module->streamResponse = [false, ['HTTP/1.1 401 Unauthorized', 'WWW-Authenticate: Bearer'], []];
+
+        $this->assertFalse($module->httpPost('https://ts.example.test/fhir/token', 'grant_type=client_credentials',
+            'application/x-www-form-urlencoded', ['User-Agent: Redcap']));
+        $result = $module->redcap_module_ajax('get-valueset-info', ['valueSet' => 'http://example.test/vs'], null);
+        $this->assertStringContainsString('(HTTP 401)', $result['error']);
+    }
+
+    public function testARequestThatRunsOutOfTimeIsNotSentAgainOnTheFallback(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        $module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = CURLE_OPERATION_TIMEDOUT;
+
+        $this->assertFalse($module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']));
+        $this->assertFalse($module->httpPost('https://ts.example.test/fhir/token', 'grant_type=client_credentials',
+            'application/x-www-form-urlencoded', ['User-Agent: Redcap']));
+        $this->assertSame([], $module->streamRequests);
+    }
+
+    public function testWhenCurlCannotConnectTheFallbackIsStillTried(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        $module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 7;
+        $module->streamResponse = ['ok', ['HTTP/1.1 200 OK'], []];
+
+        $this->assertSame('ok', $module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']));
+        $this->assertCount(1, $module->streamRequests);
+    }
+
+    public function testARedirectChainThatStopsPartWayIsUnfinishedNotAFallbackRefusal(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 7;
+        FakeHttpTransport::$redirectCount = 1;
+        $module->streamResponse = ['', ['HTTP/1.1 302 Found', 'Location: https://down.test/fhir/metadata'], []];
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['fhir_follow_redirects' => true]));
+
+        $this->assertSame([], $module->streamRequests);
+        $this->assertStringContainsString('could not be followed to the end', $errors);
+    }
+
+    public function testATokenRequestIsAPostThatA303TurnsIntoAGet(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$response = 'ok';
+
+        $this->module->httpPost('https://ts.example.test/fhir/token', 'grant_type=client_credentials', 'application/x-www-form-urlencoded', []);
+
+        $this->assertTrue(FakeHttpTransport::$calls[0]['post']);
+        $this->assertNull(FakeHttpTransport::$calls[0]['custom_request'], 'a custom POST method would stay POST after a 303');
+    }
+
+    public function testNoLookupIsSentWithoutTheTokenItNeeds(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        $this->module->systemSettings['authentication_type'] = 'cc';
+        $this->module->systemSettings['cc_token_endpoint'] = 'https://ts.example.test/fhir/token';
+        FakeHttpTransport::$response = false;
+
+        $search = $this->module->searchOntology('http://example.test/vs', 'asth', 20);
+        $info = $this->module->redcap_module_ajax('get-valueset-info', ['valueSet' => 'http://example.test/vs'], null);
+        $find = $this->module->findValueSet('name', 'asth');
+
+        $this->assertSame([], $search);
+        $this->assertSame('No access token could be obtained for the terminology server. An administrator needs to check the'
+            . ' authentication settings of the module.', $info['error']);
+        $this->assertSame($info['error'], $find['error']);
+        foreach (FakeHttpTransport::$calls as $call) {
+            $this->assertSame('https://ts.example.test/fhir/token', $call['url'], 'only token requests');
+        }
+        $this->assertSame(0, (int) ($this->module->systemSettings['fhir_breaker_failures'] ?? 0), 'not the FHIR server\'s failure');
+    }
+
+    public function testWithNoAuthenticationTheLookupIsSentWithoutAHeader(): void
+    {
+        $this->module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        FakeHttpTransport::$response = '{"expansion":{"contains":[]}}';
+
+        $this->assertNull($this->module->getAuthHeader());
+        $this->module->getValueSetInfo('http://example.test/vs');
+        $this->assertSame(['User-Agent: Redcap'], FakeHttpTransport::$calls[0]['headers']);
+    }
+
+    public function testSettingsCheckErrorsShowAUrlsAmpersandsAsTheyAre(): void
+    {
+        FakeHttpTransport::$response = false;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'authentication_type' => 'cc', 'cc_token_endpoint' => "https://auth.example.test/token?realm=a&x=o'b",
+            'cc_client_id' => 'id', 'cc_client_secret' => 'secret',
+        ]));
+
+        $this->assertStringContainsString("https://auth.example.test/token?realm=a&x=o'b", $errors, 'a plain-text alert');
+    }
+
+    public function testTheFallbackCollectsEveryWarningAndLeavesTheErrorHandlerAsItWas(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        $before = set_error_handler(null);
+        restore_error_handler();
+
+        [$content, , $warnings] = $module->realStreamRequest('file:///nonexistent/fhir-provider-test');
+
+        $this->assertFalse($content);
+        $this->assertNotEmpty($warnings);
+        $this->assertStringContainsString('Failed to open stream', end($warnings));
+        $after = set_error_handler(null);
+        restore_error_handler();
+        $this->assertSame($before, $after);
     }
 }
