@@ -13,7 +13,7 @@ automatically generated commit-by-commit record, see [CHANGELOG.md](./CHANGELOG.
 ## Requirements
 
 - PHP 8.0.0 or later
-- REDCap 8.8.1 or later, on External Module framework version 16 or later
+- REDCap 15.0.9 or later (the first LTS with External Module framework version 16; on the standard track, 14.6.4)
 
 As part of release 8.8.1 of REDCap an extension point was added to allow external modules to become an 
 *'Ontology Provider'*. These act like the existing BioPortal ontology mechanism, but allow alternative sources.
@@ -40,6 +40,23 @@ authority, or adding your certificate authority to PHP's CA bundle (`curl.cainfo
 - ***Why***
 Without the check, anyone on the network path to the terminology server or token endpoint could present their own
 certificate, receive the client secret and Bearer tokens, and answer lookups with codes of their choosing.
+- ***Which CA certificates are trusted***
+The certificate is checked against the web server's own CA store first (PHP's `curl.cainfo` / `openssl.cafile`, or
+the operating system's). If that store can't verify it, or can't be loaded, and REDCap's Control Center
+"CA certificates" setting says to use the bundle of CA certificates included in REDCap (the default), the request is
+sent once more checking against REDCap's bundle. That is the bundle REDCap's own FHIR/EHR features use. A
+certificate from an internal certificate authority therefore keeps working when that authority is in the web
+server's store, and a server whose own store is missing or out of date can still check public certificates. The
+second try is made only when the first failed before the request was sent (not after a redirect), and only within
+the module's timeout. The PHP error log notes, once a session for each server, when only REDCap's bundle could
+verify a certificate: fixing the web server's store saves the extra handshake.
+
+### Requests through REDCap's proxy
+
+The module sends its requests through the proxy set in REDCap's Control Center as REDCap itself does. On REDCap
+17.6 and later that includes the "Use the configured proxy for same-host requests?" setting: when it is Yes, a
+terminology server on the REDCap server's own host is reached through the proxy too. On earlier versions, as
+before, a request goes through the proxy unless its host is the REDCap server's own.
 
 ### Refused requests, timeouts and tokens
 
@@ -254,7 +271,7 @@ The following site wide settings are available:
      * `https://fhir.loinc.org` is a test server hosted by LOINC (see https://loinc.org/fhir/). This server uses basic authentication and only contains LOINC, not SNOMED CT or other valuesets.
   * `FHIR request timeout (seconds)` - the maximum time to wait both to *connect* to the FHIR server and to complete the entire request before giving up. Defaults to 10 seconds if left blank. Protects against both an unreachable/refusing host and one that accepts the connection and then stalls (see "Security and performance fixes" below). Increase it if the terminology server is slow; decrease it to fail faster.
   * `Follow HTTP redirects from the terminology server` - off by default: a redirect from the FHIR server or token endpoint makes the request fail (the settings check names where it pointed), so every request stays on the URLs configured here. Prefer entering the URL the server redirects to; tick this only if that isn't possible. Redirects are never followed when PHP's curl extension is unavailable.
-  * `Skip TLS certificate checks for the terminology server and token endpoint` - off by default: the module checks the TLS certificate of the FHIR server and token endpoint, and a request to a server whose certificate can't be verified fails (the settings check says so). Prefer a certificate from a public certificate authority, or adding your certificate authority to PHP's CA bundle (`curl.cainfo` / `openssl.cafile`); tick this only if neither is possible.
+  * `Skip TLS certificate checks for the terminology server and token endpoint` - off by default: the module checks the TLS certificate of the FHIR server and token endpoint, and a request to a server whose certificate can't be verified fails (the settings check says so). Prefer a certificate from a public certificate authority, or adding your certificate authority to PHP's CA bundle (`curl.cainfo` / `openssl.cafile`); tick this only if neither is possible. (When the web server's CA store can't verify a certificate, REDCap's own CA bundle is tried as well if the Control Center "CA certificates" setting says to use it: see "Which CA certificates are trusted" above.)
   * `SNOMEDCT Support` - when this checkbox is checked the search by 'SNOMED CT Refset' and 'SNOMED CT isa implicit valueset' will be made available.
   * `LOINC Support` - this dropdown controls the use of search by 'LOINC implicit answer set'. It options are
     *  `LOINC not available` - The search by 'LOINC implicit answer set' will not be available.

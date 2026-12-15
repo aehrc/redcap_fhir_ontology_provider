@@ -2299,4 +2299,328 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
     {
         $_SESSION = [];
     }
+
+    // --- REDCap's CA bundle and core's proxy rule ----------------------------
+
+    private const BUNDLE = '/var/www/redcap/redcap_v17.6.10/Resources/misc/cacert.pem';
+
+    /**
+     * A module whose REDCap-side inputs are set by the test: REDCap's CA bundle (null: the Control
+     * Center setting is off), core's shouldUseProxy() (null: this REDCap hasn't got one), the proxy
+     * host; fallback requests are recorded and answered from $streamResponses, in order.
+     */
+    private function moduleWithSeams(?string $bundle = self::BUNDLE, ?\Closure $coreProxyRule = null, string $proxyHost = ''): FhirOntologyAutocompleteExternalModule
+    {
+        $module = new class extends FhirOntologyAutocompleteExternalModule {
+            public ?string $bundle = null;
+            public ?\Closure $coreRule = null;
+            public string $proxyHost = '';
+            /** @var list<array{url: string, context: array<string, array<string, mixed>>}> */
+            public array $streamRequests = [];
+            /** @var list<array{0: string|false, 1: list<string>, 2: list<string>}> */
+            public array $streamResponses = [];
+
+            #[\Override]
+            protected function redcapCaBundle(): ?string
+            {
+                return $this->bundle;
+            }
+
+            #[\Override]
+            protected function coreProxyRule(): ?callable
+            {
+                return $this->coreRule;
+            }
+
+            #[\Override]
+            protected function proxyHostname(): string
+            {
+                return $this->proxyHost;
+            }
+
+            #[\Override]
+            protected function streamRequest(string $fullUrl, array $context): array
+            {
+                $this->streamRequests[] = ['url' => $fullUrl, 'context' => $context];
+                return array_shift($this->streamResponses) ?? [false, [], []];
+            }
+        };
+        $module->bundle = $bundle;
+        $module->coreRule = $coreProxyRule;
+        $module->proxyHost = $proxyHost;
+        $module->systemSettings['fhir_api_url'] = 'https://ts.example.test/fhir';
+        return $module;
+    }
+
+    /** The warnings PHP 8.3's stream wrapper gives for a certificate it can't verify. */
+    private const CERTIFICATE_WARNINGS = [
+        "file_get_contents(): SSL operation failed with code 1. OpenSSL Error messages:\nerror:0A000086:SSL routines::certificate verify failed",
+        'file_get_contents(): Failed to enable crypto',
+    ];
+
+    public function testACertificateTheServersStoreCantVerifyIsRetriedWithRedcapsBundle(): void
+    {
+        $module = $this->moduleWithSeams();
+        FakeHttpTransport::$queue = [[false, 0, 60], ['{"ok":true}', 200, 0]];
+
+        $this->assertSame('{"ok":true}', $module->httpGet('https://ts.example.test/fhir/metadata', ['User-Agent: Redcap']));
+
+        $this->assertCount(2, FakeHttpTransport::$calls);
+        $this->assertNull(FakeHttpTransport::$calls[0]['cainfo'], 'the server\'s own store first');
+        $this->assertSame(self::BUNDLE, FakeHttpTransport::$calls[1]['cainfo']);
+        $this->assertTrue(FakeHttpTransport::$calls[1]['verify_peer']);
+        $this->assertSame(2, FakeHttpTransport::$calls[1]['verify_host']);
+    }
+
+    public function testAStoreThatCantBeLoadedIsRetriedWithRedcapsBundle(): void
+    {
+        $module = $this->moduleWithSeams();
+        FakeHttpTransport::$queue = [[false, 0, 77], ['{}', 200, 0]];
+
+        $this->assertSame('{}', $module->httpPost('https://ts.example.test/fhir/ValueSet/$expand', '{}', 'application/json', []));
+        $this->assertSame(self::BUNDLE, FakeHttpTransport::$calls[1]['cainfo']);
+    }
+
+    public function testAnInternalCaInTheServersStoreIsNotRetried(): void
+    {
+        $module = $this->moduleWithSeams();
+        FakeHttpTransport::$response = '{}';
+
+        $module->httpGet('https://ts.example.test/fhir/metadata', []);
+
+        $this->assertCount(1, FakeHttpTransport::$calls);
+        $this->assertNull(FakeHttpTransport::$calls[0]['cainfo']);
+    }
+
+    public function testNoRetryWhenRedcapsBundleSettingIsOffOrTheFileIsMissing(): void
+    {
+        // (redcapCaBundle() is null for both)
+        $module = $this->moduleWithSeams(null);
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 60;
+
+        $this->assertFalse($module->httpGet('https://ts.example.test/fhir/metadata', []));
+        $this->assertCount(1, FakeHttpTransport::$calls);
+    }
+
+    public function testNoRetryWhenTheCheckIsSkipped(): void
+    {
+        $module = $this->moduleWithSeams();
+        $module->systemSettings['fhir_skip_tls_verify'] = true;
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 60;
+
+        $module->httpGet('https://ts.example.test/fhir/metadata', []);
+        $this->assertCount(1, FakeHttpTransport::$calls);
+    }
+
+    public function testNoRetryAfterAFollowedRedirect(): void
+    {
+        $module = $this->moduleWithSeams();
+        $module->systemSettings['fhir_follow_redirects'] = true;
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 60;
+        FakeHttpTransport::$redirectCount = 1;
+
+        $module->httpPost('https://ts.example.test/fhir/ValueSet/$expand', '{}', 'application/json', []);
+        $this->assertCount(1, FakeHttpTransport::$calls, 'the first server already had the POST');
+    }
+
+    public function testATokenRequestIsSentOnceOnTheRetry(): void
+    {
+        $module = $this->moduleWithSeams();
+        $module->systemSettings['cc_token_endpoint'] = 'https://auth.example.test/token';
+        FakeHttpTransport::$queue = [[false, 0, 60], ['{"access_token":"t","expires_in":3600}', 200, 0]];
+
+        $this->assertSame('t', $module->getClientCredentialsToken('https://auth.example.test/token', 'id', 'secret'));
+
+        // (curl got the POST once: the first attempt failed in the TLS handshake, before anything was sent)
+        $this->assertCount(2, FakeHttpTransport::$calls);
+        $this->assertSame([null, self::BUNDLE], array_column(FakeHttpTransport::$calls, 'cainfo'));
+    }
+
+    public function testTheRetryGetsOnlyTheTimeLeft(): void
+    {
+        $module = $this->moduleWithSeams();
+        $module->systemSettings['fhir_timeout'] = '10';
+        FakeHttpTransport::$queue = [[false, 0, 60], ['{}', 200, 0]];
+        FakeHttpTransport::$totalTime = 2.5;
+
+        $module->httpGet('https://ts.example.test/fhir/metadata', []);
+
+        $this->assertSame(10, FakeHttpTransport::$calls[0]['total_timeout']);
+        $this->assertNull(FakeHttpTransport::$calls[0]['timeout_ms']);
+        $this->assertSame(7500, FakeHttpTransport::$calls[1]['timeout_ms']);
+        $this->assertSame(7500, FakeHttpTransport::$calls[1]['connect_timeout_ms']);
+    }
+
+    public function testNoRetryWhenTheTimeIsUsedUp(): void
+    {
+        $module = $this->moduleWithSeams();
+        $module->systemSettings['fhir_timeout'] = '5';
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 60;
+        FakeHttpTransport::$totalTime = 4.95;
+
+        $module->httpGet('https://ts.example.test/fhir/metadata', []);
+        $this->assertCount(1, FakeHttpTransport::$calls);
+    }
+
+    public function testBundleRetryTimeLeft(): void
+    {
+        $this->assertNull(FhirRequestPolicy::bundleRetryTimeLeft(false, 0, 10, 0.0), 'no bundle');
+        $this->assertNull(FhirRequestPolicy::bundleRetryTimeLeft(true, 1, 10, 0.0), 'after a redirect');
+        $this->assertSame(INF, FhirRequestPolicy::bundleRetryTimeLeft(true, 0, null, 3.0), 'no timeout');
+        $this->assertSame(6.0, FhirRequestPolicy::bundleRetryTimeLeft(true, 0, '10', 4.0));
+        $this->assertEqualsWithDelta(0.15, FhirRequestPolicy::bundleRetryTimeLeft(true, 0, 1, 0.85), 1e-9, 'just enough');
+        $this->assertNull(FhirRequestPolicy::bundleRetryTimeLeft(true, 0, 1, 0.95), 'not enough');
+    }
+
+    public function testWhenBothStoresFailTheSettingsCheckSaysRedcapsBundleWasTried(): void
+    {
+        $module = $this->moduleWithSeams();
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 60;
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['fhir_api_url' => 'https://ts.example.test/fhir']));
+
+        $this->assertCount(2, FakeHttpTransport::$calls);
+        $this->assertSame([], $module->streamRequests, 'still not sent on the fallback');
+        $this->assertStringContainsString("the server's TLS certificate could not be verified", $errors);
+        $this->assertStringContainsString('Skip TLS certificate checks for the terminology server and token endpoint', $errors);
+        $this->assertStringContainsString("REDCap's CA bundle (Control Center, CA certificates) was tried as well", $errors);
+    }
+
+    public function testWithRedcapsBundleOffTheSettingsCheckMessageIsUnchanged(): void
+    {
+        $module = $this->moduleWithSeams(null);
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 60;
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['fhir_api_url' => 'https://ts.example.test/fhir']));
+
+        $this->assertStringContainsString("the server's TLS certificate could not be verified", $errors);
+        $this->assertStringNotContainsString("REDCap's CA bundle", $errors);
+    }
+
+    public function testTheFallbackRetriesWithRedcapsBundle(): void
+    {
+        $module = $this->moduleWithSeams();
+        $module->systemSettings['fhir_timeout'] = '10';
+        FakeHttpTransport::$httpCode = 0;
+        $module->streamResponses = [[false, [], self::CERTIFICATE_WARNINGS], ['{}', ['HTTP/1.1 200 OK'], []]];
+
+        $this->assertSame('{}', $module->httpGet('https://ts.example.test/fhir/metadata', []));
+
+        $this->assertCount(2, $module->streamRequests);
+        $this->assertArrayNotHasKey('cafile', $module->streamRequests[0]['context']['ssl']);
+        $this->assertSame(self::BUNDLE, $module->streamRequests[1]['context']['ssl']['cafile']);
+        $this->assertTrue($module->streamRequests[1]['context']['ssl']['verify_peer']);
+        $this->assertLessThanOrEqual(10.0, $module->streamRequests[1]['context']['http']['timeout']);
+        $this->assertGreaterThan(9.0, $module->streamRequests[1]['context']['http']['timeout']);
+    }
+
+    public function testTheFallbackDoesNotRetryWithoutRedcapsBundle(): void
+    {
+        $module = $this->moduleWithSeams(null);
+        FakeHttpTransport::$httpCode = 0;
+        $module->streamResponses = [[false, [], self::CERTIFICATE_WARNINGS]];
+
+        $this->assertFalse($module->httpGet('https://ts.example.test/fhir/metadata', []));
+        $this->assertCount(1, $module->streamRequests);
+    }
+
+    public function testASuccessWithRedcapsBundleIsLoggedOncePerSessionPerHost(): void
+    {
+        $module = $this->moduleWithSeams();
+        $log = tempnam(sys_get_temp_dir(), 'log');
+        $previous = ini_set('error_log', $log);
+        try {
+            for ($i = 0; $i < 3; $i++) {
+                FakeHttpTransport::$queue = [[false, 0, 60], ['{}', 200, 0]];
+                $module->httpGet('https://ts.example.test/fhir/metadata', []);
+            }
+            $module->systemSettings['fhir_api_url'] = 'https://other.example.test/fhir';
+            FakeHttpTransport::$queue = [[false, 0, 60], ['{}', 200, 0]];
+            $module->httpGet('https://other.example.test/fhir/metadata', []);
+        } finally {
+            ini_set('error_log', (string) $previous);
+        }
+        $lines = (string) file_get_contents($log);
+        unlink($log);
+
+        $this->assertSame(1, substr_count($lines, 'https://ts.example.test/fhir/metadata was verified with REDCap\'s CA bundle'));
+        $this->assertSame(1, substr_count($lines, 'https://other.example.test/fhir/metadata was verified with REDCap\'s CA bundle'));
+    }
+
+    public function testCoresProxyRuleDecidesWhereItExists(): void
+    {
+        $asked = [];
+        $module = $this->moduleWithSeams(null, static function (string $url) use (&$asked): bool {
+            $asked[] = $url;
+            return true;
+        }, 'http://proxy.example.test:3128');
+        // (sameHostUrl() says REDCap's own host: core's rule, "proxy same host" on, still sends it via the proxy)
+        FakeHttpTransport::$response = '{}';
+
+        $module->httpGet('https://ts.example.test/fhir/metadata', []);
+        $module->httpPost('https://ts.example.test/fhir/ValueSet/$expand', '{}', 'application/json', []);
+
+        $this->assertSame(['http://proxy.example.test:3128', 'http://proxy.example.test:3128'], array_column(FakeHttpTransport::$calls, 'proxy'));
+        $this->assertSame(['https://ts.example.test/fhir/metadata', 'https://ts.example.test/fhir/ValueSet/$expand'], $asked);
+    }
+
+    public function testCoresProxyRuleCanSendARequestDirect(): void
+    {
+        $module = $this->moduleWithSeams(null, static fn (string $url): bool => false, 'http://proxy.example.test:3128');
+        FakeHttpTransport::$sameHost = false;
+        FakeHttpTransport::$response = '{}';
+
+        $module->httpGet('https://ts.example.test/fhir/metadata', []);
+        $this->assertNull(FakeHttpTransport::$calls[0]['proxy']);
+    }
+
+    public function testWithoutCoresRuleAProxyIsUsedForOtherHostsOnly(): void
+    {
+        $module = $this->moduleWithSeams(null, null, 'http://proxy.example.test:3128');
+        FakeHttpTransport::$response = '{}';
+
+        FakeHttpTransport::$sameHost = false;
+        $module->httpGet('https://ts.example.test/fhir/metadata', []);
+        FakeHttpTransport::$sameHost = true;
+        $module->httpGet('https://ts.example.test/fhir/metadata', []);
+
+        $this->assertSame(['http://proxy.example.test:3128', null], array_column(FakeHttpTransport::$calls, 'proxy'));
+    }
+
+    public function testNoProxyIsSetWhenNoneIsConfigured(): void
+    {
+        $module = $this->moduleWithSeams(null, null, '');
+        FakeHttpTransport::$sameHost = false;
+        FakeHttpTransport::$httpCode = 0;
+        $module->streamResponses = [['{}', ['HTTP/1.1 200 OK'], []]];
+
+        $module->httpGet('https://ts.example.test/fhir/metadata', []);
+
+        $this->assertNull(FakeHttpTransport::$calls[0]['proxy'], 'curl');
+        $this->assertArrayNotHasKey('proxy', $module->streamRequests[0]['context']['http'], 'the fallback');
+    }
+
+    public function testTheFallbackFollowsCoresProxyRule(): void
+    {
+        $module = $this->moduleWithSeams(null, static fn (string $url): bool => true, 'http://proxy.example.test:3128');
+        FakeHttpTransport::$httpCode = 0;
+        $module->streamResponses = [['{}', ['HTTP/1.1 200 OK'], []], ['{}', ['HTTP/1.1 200 OK'], []]];
+
+        $module->httpGet('https://ts.example.test/fhir/metadata', []);
+        $module->httpPost('https://ts.example.test/fhir/ValueSet/$expand', '{}', 'application/json', []);
+
+        foreach ($module->streamRequests as $request) {
+            $this->assertSame('tcp://proxy.example.test:3128', $request['context']['http']['proxy']);
+            $this->assertTrue($request['context']['http']['request_fulluri']);
+            $this->assertStringContainsString('Proxy-Authorization: Basic ' . base64_encode('proxyuser:proxypass'),
+                $request['context']['http']['header']);
+        }
+        $this->assertCount(2, $module->streamRequests);
+    }
 }

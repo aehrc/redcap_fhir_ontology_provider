@@ -39,18 +39,24 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
         public static int $connectCode = 0;
 
         /**
-         * Answers for the next requests, in order, each [body, http_code]: a request takes the
-         * first. Once it is empty, requests get $response/$httpCode again.
+         * Answers for the next requests, in order, each [body, http_code] or [body, http_code, errno]:
+         * a request takes the first. Once it is empty, requests get $response/$httpCode/$errno again.
          *
-         * @var list<array{0: string|false, 1: int}>
+         * @var list<array{0: string|false, 1: int, 2?: int}>
          */
         public static array $queue = [];
 
         /** Seconds curl_exec() takes, for the circuit breaker's slow-failure rule. */
         public static float $delay = 0.0;
 
-        /** @var array{0: string|false, 1: int}|null the queued answer the latest request took */
+        /** @var array{0: string|false, 1: int, 2?: int}|null the queued answer the latest request took */
         public static ?array $current = null;
+
+        /** curl_getinfo()'s total_time: seconds the request took, for the CA bundle retry's time left. */
+        public static float $totalTime = 0.0;
+
+        /** What the fake sameHostUrl() says: true (REDCap's own host) unless a test says otherwise. */
+        public static bool $sameHost = true;
 
         public static function reset(): void
         {
@@ -64,6 +70,8 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
             self::$queue = [];
             self::$delay = 0.0;
             self::$current = null;
+            self::$totalTime = 0.0;
+            self::$sameHost = true;
         }
     }
 
@@ -120,17 +128,17 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
         // (matches the old http_get()/http_post() fakes' behavior exactly, so no
         // other test needed to change for this).
         return ['http_code' => FakeHttpTransport::$current !== null ? FakeHttpTransport::$current[1] : FakeHttpTransport::$httpCode, 'redirect_url' => FakeHttpTransport::$redirectUrl,
-            'redirect_count' => FakeHttpTransport::$redirectCount];
+            'redirect_count' => FakeHttpTransport::$redirectCount, 'total_time' => FakeHttpTransport::$totalTime];
     }
 
     function curl_errno($handle)
     {
-        return FakeHttpTransport::$errno;
+        return FakeHttpTransport::$current[2] ?? FakeHttpTransport::$errno;
     }
 
     function sameHostUrl($url)
     {
-        return true;
+        return FakeHttpTransport::$sameHost;
     }
 
     function recordCall($handle, $isPost)
@@ -149,6 +157,10 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
             'custom_request' => $handle->options[CURLOPT_CUSTOMREQUEST] ?? null,
             'verify_peer' => $handle->options[CURLOPT_SSL_VERIFYPEER] ?? null,
             'verify_host' => $handle->options[CURLOPT_SSL_VERIFYHOST] ?? null,
+            'cainfo' => $handle->options[CURLOPT_CAINFO] ?? null,
+            'connect_timeout_ms' => $handle->options[CURLOPT_CONNECTTIMEOUT_MS] ?? null,
+            'timeout_ms' => $handle->options[CURLOPT_TIMEOUT_MS] ?? null,
+            'proxy' => $handle->options[CURLOPT_PROXY] ?? null,
             'redir_protocols' => $handle->options[defined('CURLOPT_REDIR_PROTOCOLS_STR') ? CURLOPT_REDIR_PROTOCOLS_STR : CURLOPT_REDIR_PROTOCOLS] ?? null,
         ];
     }
