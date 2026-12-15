@@ -2602,7 +2602,7 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
 
         $module->httpGet('https://ts.example.test/fhir/metadata', []);
 
-        $this->assertNull(FakeHttpTransport::$calls[0]['proxy'], 'curl');
+        $this->assertSame('', FakeHttpTransport::$calls[0]['proxy'], 'curl: none, not one from the environment');
         $this->assertArrayNotHasKey('proxy', $module->streamRequests[0]['context']['http'], 'the fallback');
     }
 
@@ -2622,5 +2622,63 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
                 $request['context']['http']['header']);
         }
         $this->assertCount(2, $module->streamRequests);
+    }
+
+    public function testAFailedRetryReportsTheFirstFailureAndIsNotSentOnTheFallback(): void
+    {
+        $module = $this->moduleWithSeams();
+        // (the server's store couldn't be loaded; the retry then ran out of the time left)
+        FakeHttpTransport::$queue = [[false, 0, 77], [false, 0, CURLE_OPERATION_TIMEDOUT]];
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['fhir_api_url' => 'https://ts.example.test/fhir']));
+
+        $this->assertCount(2, FakeHttpTransport::$calls);
+        $this->assertSame([], $module->streamRequests, 'not sent on the fallback');
+        $this->assertStringContainsString("PHP's CA bundle on the REDCap server could not be loaded", $errors);
+        $this->assertStringContainsString("REDCap's CA bundle (Control Center, CA certificates) was tried as well", $errors);
+        $this->assertStringNotContainsString('no answer within', $errors);
+    }
+
+    public function testAFallbackRetryThatFailsAgainStillReportsTheCertificate(): void
+    {
+        $module = $this->moduleWithSeams();
+        FakeHttpTransport::$httpCode = 0;
+        $module->streamResponses = [[false, [], self::CERTIFICATE_WARNINGS], [false, [], ['file_get_contents(): read timed out']]];
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['fhir_api_url' => 'https://ts.example.test/fhir']));
+
+        $this->assertCount(2, $module->streamRequests);
+        $this->assertStringContainsString("the server's TLS certificate could not be verified", $errors);
+        $this->assertStringContainsString("REDCap's CA bundle (Control Center, CA certificates) was tried as well", $errors);
+    }
+
+    public function testTheBundleLogLineLeavesOutTheSearchAUserTyped(): void
+    {
+        $module = $this->moduleWithSeams();
+        $log = tempnam(sys_get_temp_dir(), 'log');
+        $previous = ini_set('error_log', $log);
+        try {
+            FakeHttpTransport::$queue = [[false, 0, 60], ['{}', 200, 0]];
+            $module->httpGet('https://ts.example.test/fhir/ValueSet/$expand?filter=private-search-text', []);
+        } finally {
+            ini_set('error_log', (string) $previous);
+        }
+        $lines = (string) file_get_contents($log);
+        unlink($log);
+
+        $this->assertStringContainsString("was verified with REDCap's CA bundle", $lines);
+        $this->assertStringNotContainsString('private-search-text', $lines);
+    }
+
+    public function testCoresProxyRuleNeedsAProxyToBeSet(): void
+    {
+        $module = $this->moduleWithSeams(null, static fn (string $url): bool => true, '');
+        FakeHttpTransport::$httpCode = 0;
+        $module->streamResponses = [['{}', ['HTTP/1.1 200 OK'], []]];
+
+        $module->httpGet('https://ts.example.test/fhir/metadata', []);
+        $this->assertSame('', FakeHttpTransport::$calls[0]['proxy']);
+        $this->assertArrayNotHasKey('proxy', $module->streamRequests[0]['context']['http'], 'the fallback');
+        $this->assertArrayNotHasKey('request_fulluri', $module->streamRequests[0]['context']['http']);
     }
 }
