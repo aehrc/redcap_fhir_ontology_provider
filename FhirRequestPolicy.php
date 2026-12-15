@@ -182,6 +182,23 @@ class FhirRequestPolicy
     }
 
     /**
+     * Whether the stream wrapper's warnings say PHP's own CA file couldn't be loaded (openssl.cafile
+     * names a file that isn't there, or holds no certificates) - this server's setup, as curl's
+     * errno 77 is, not the remote certificate.
+     *
+     * @param array<int, string> $warnings
+     */
+    public static function isCaFileWarning(array $warnings): bool
+    {
+        foreach ($warnings as $warning) {
+            if (stripos($warning, 'failed loading cafile') !== false || stripos($warning, 'no valid certs found cafile') !== false) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether the stream wrapper's warnings say the server's TLS certificate couldn't be verified:
      * OpenSSL's "certificate verify failed" (untrusted, self-signed, expired), or PHP's own host name
      * check ("Peer certificate CN=... did not match expected CN=..."). Not "Failed to enable crypto"
