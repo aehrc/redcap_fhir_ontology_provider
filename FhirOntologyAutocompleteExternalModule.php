@@ -1911,6 +1911,7 @@ EOD;
     {
         $first = $attempt(null, INF);
         [, $info, $errno] = $first;
+        $errnoFirst = $errno;
         if ($skipTls || (!FhirRequestPolicy::isCertificateError($errno) && !FhirRequestPolicy::isCaBundleError($errno))) {
             return $first;
         }
@@ -1923,13 +1924,23 @@ EOD;
         }
         $this->lastRedcapBundleTried = true;
         $second = $attempt($bundle, $timeLeft);
-        if ($second[2] !== 0) {
-            // (failed again: the first attempt's failure is the one to report - the retry's may be a
-            // timeout in what little time was left - and it isn't sent on to the fallback)
-            return $first;
+        $secondInfo = is_array($second[1]) ? $second[1] : [];
+        // (the retry got past the certificate check REDCap's bundle was tried for: an answer, even an
+        // error status, or a redirect followed)
+        $verified = $second[2] === 0 || (int) ($secondInfo['http_code'] ?? 0) !== 0
+            || (int) ($secondInfo['redirect_count'] ?? 0) > 0;
+        if ($verified) {
+            $this->noteRedcapBundleUsed($fullUrl);
+            return $second;
         }
-        $this->noteRedcapBundleUsed($fullUrl);
-        return $second;
+        if (FhirRequestPolicy::isCaBundleError($errnoFirst) && FhirRequestPolicy::isCertificateError($second[2])) {
+            // (PHP's store couldn't be loaded, and with REDCap's bundle the certificate itself was
+            // found untrusted: that is the failure to fix)
+            return $second;
+        }
+        // (failed again, no further: the first attempt's failure is the one to report - the retry's may
+        // be a timeout in what little time was left - and it isn't sent on to the fallback)
+        return $first;
     }
 
     /**

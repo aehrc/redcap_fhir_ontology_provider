@@ -2716,4 +2716,29 @@ final class FhirOntologyAutocompleteExternalModuleTest extends TestCase
         $this->assertTrue(FhirRequestPolicy::isCaFileWarning(["no valid certs found cafile stream: `/etc/ssl/empty.pem'"]));
         $this->assertFalse(FhirRequestPolicy::isCaFileWarning(self::CERTIFICATE_WARNINGS));
     }
+
+    public function testARetryThatFindsTheCertificateUntrustedIsReportedWhenPhpsStoreCouldntBeLoaded(): void
+    {
+        $module = $this->moduleWithSeams();
+        FakeHttpTransport::$queue = [[false, 0, 77], [false, 0, 60]];
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['fhir_api_url' => 'https://ts.example.test/fhir']));
+
+        $this->assertCount(2, FakeHttpTransport::$calls);
+        $this->assertStringContainsString("the server's TLS certificate could not be verified", $errors);
+        $this->assertStringContainsString('was tried as well', $errors);
+    }
+
+    public function testARetryThatGotPastTheCertificateIsWhatIsReported(): void
+    {
+        $module = $this->moduleWithSeams();
+        // (verified with REDCap's bundle, then redirected to a server whose certificate fails)
+        FakeHttpTransport::$queue = [[false, 0, 60], [false, 0, 60, 1]];
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['fhir_api_url' => 'https://ts.example.test/fhir', 'fhir_follow_redirects' => true]));
+
+        $this->assertCount(2, FakeHttpTransport::$calls);
+        $this->assertSame([], $module->streamRequests, 'not sent on the fallback');
+        $this->assertStringContainsString('the TLS certificate of the server it led to could not be verified', $errors);
+    }
 }

@@ -39,7 +39,7 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
         public static int $connectCode = 0;
 
         /**
-         * Answers for the next requests, in order, each [body, http_code] or [body, http_code, errno]:
+         * Answers for the next requests, in order, each [body, http_code], [body, http_code, errno] or [body, http_code, errno, redirect_count]:
          * a request takes the first. Once it is empty, requests get $response/$httpCode/$errno again.
          *
          * @var list<array{0: string|false, 1: int, 2?: int}>
@@ -49,7 +49,7 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
         /** Seconds curl_exec() takes, for the circuit breaker's slow-failure rule. */
         public static float $delay = 0.0;
 
-        /** @var array{0: string|false, 1: int, 2?: int}|null the queued answer the latest request took */
+        /** @var array{0: string|false, 1: int, 2?: int, 3?: int}|null the queued answer the latest request took */
         public static ?array $current = null;
 
         /** curl_getinfo()'s total_time: seconds the request took, for the CA bundle retry's time left. */
@@ -128,7 +128,7 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
         // (matches the old http_get()/http_post() fakes' behavior exactly, so no
         // other test needed to change for this).
         return ['http_code' => FakeHttpTransport::$current !== null ? FakeHttpTransport::$current[1] : FakeHttpTransport::$httpCode, 'redirect_url' => FakeHttpTransport::$redirectUrl,
-            'redirect_count' => FakeHttpTransport::$redirectCount, 'total_time' => FakeHttpTransport::$totalTime];
+            'redirect_count' => FakeHttpTransport::$current[3] ?? FakeHttpTransport::$redirectCount, 'total_time' => FakeHttpTransport::$totalTime];
     }
 
     function curl_errno($handle)
