@@ -153,6 +153,51 @@ class FhirRequestPolicy
         return $errno === 77;
     }
 
+    /** Below this many seconds left, a retry with REDCap's CA bundle isn't worth sending. */
+    public const MIN_BUNDLE_RETRY_SECONDS = 0.1;
+
+    /**
+     * Whether a request whose certificate check failed may be sent once more with REDCap's CA bundle,
+     * and how long that retry may take: null for no retry, INF when there's no timeout, else the
+     * seconds left of $timeout after $elapsed.
+     *
+     * Only when REDCap's bundle is to be used ($haveBundle: core's "CA certificates" setting is on,
+     * the module's skip setting isn't ticked, the file is there) and the failure came on the first
+     * connection ($redirectCount 0). A certificate failure there is in the TLS handshake, before any
+     * of the request is sent, so the retry never sends a request twice; after a followed redirect the
+     * earlier server already had it.
+     *
+     * @param mixed $timeout the module's timeout setting, in seconds
+     */
+    public static function bundleRetryTimeLeft(bool $haveBundle, int $redirectCount, $timeout, float $elapsed): ?float
+    {
+        if (!$haveBundle || $redirectCount > 0) {
+            return null;
+        }
+        if (!is_numeric($timeout) || (float) $timeout <= 0) {
+            return INF;
+        }
+        $left = (float) $timeout - $elapsed;
+        return $left >= self::MIN_BUNDLE_RETRY_SECONDS ? $left : null;
+    }
+
+    /**
+     * Whether the stream wrapper's warnings say PHP's own CA file couldn't be loaded (openssl.cafile
+     * names a file that isn't there, or holds no certificates) - this server's setup, as curl's
+     * errno 77 is, not the remote certificate.
+     *
+     * @param array<int, string> $warnings
+     */
+    public static function isCaFileWarning(array $warnings): bool
+    {
+        foreach ($warnings as $warning) {
+            if (stripos($warning, 'failed loading cafile') !== false || stripos($warning, 'no valid certs found cafile') !== false) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Whether the stream wrapper's warnings say the server's TLS certificate couldn't be verified:
      * OpenSSL's "certificate verify failed" (untrusted, self-signed, expired), or PHP's own host name

@@ -64,4 +64,13 @@ namespace {
     function http_post($url, $params = [], $timeout = null, $content_type = 'application/x-www-form-urlencoded', $basic_auth_user_pass = '', $headers = [], &$info = null) {}
 
     function sameHostUrl($url) {}
+
+    /** REDCap 17.6+ only: the module checks function_exists() before calling it. */
+    function shouldUseProxy($url): bool {}
+
+    class System
+    {
+        /** @return array<string, mixed> */
+        public static function getConfigVals() {}
+    }
 }

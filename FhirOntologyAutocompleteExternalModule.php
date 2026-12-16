@@ -55,6 +55,9 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
     /** Whether the latest certificate failure was on a server a redirect led to, not the configured one. */
     private bool $lastTlsAfterRedirect = false;
 
+    /** Whether the latest request was sent again with REDCap's CA bundle after the server's own store failed it. */
+    private bool $lastRedcapBundleTried = false;
+
     /** Whether the latest request ran out of time. */
     private bool $lastTimedOut = false;
 
@@ -82,6 +85,9 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
     /** For the Online Designer when a lookup fails: a redirect, a certificate, a refusal or a token need an admin, not a retry. */
     private const REFUSED_REDIRECT_MESSAGE = 'The terminology server redirected the request, and the module does not follow redirects. An administrator needs to check the FHIR API URL in the module settings.';
     private const INCOMPLETE_REDIRECT_MESSAGE = "The terminology server's redirects could not be followed to the end. An administrator needs to check the FHIR API URL in the module settings.";
+    /** Session key: hosts whose certificate REDCap's CA bundle verified, already logged this session. */
+    private const REDCAP_BUNDLE_SESSION_KEY = 'FHIR_ONTOLOGY_REDCAP_CA_BUNDLE_USED';
+
     private const TLS_FAILURE_MESSAGE = "The terminology server's TLS certificate could not be verified. An administrator needs to check the module settings.";
     private const TOKEN_FAILED_MESSAGE = 'No access token could be obtained for the terminology server. An administrator needs to check the authentication settings of the module.';
     private const NOT_RESPONDING_MESSAGE = 'The terminology server is not responding. Please try again shortly.';
@@ -325,7 +331,7 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
     {
         if ($this->lastCaBundleFailure) {
             return " - PHP's CA bundle on the REDCap server could not be loaded, so no certificate can be checked. Point"
-                . ' curl.cainfo and openssl.cafile in php.ini at a CA bundle that exists';
+                . ' curl.cainfo and openssl.cafile in php.ini at a CA bundle that exists' . $this->redcapBundleAdvice();
         }
         if ($this->lastTlsAfterRedirect) {
             return " - the server redirected the request, and the TLS certificate of the server it led to could not be"
@@ -336,7 +342,7 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
             return " - the server's TLS certificate could not be verified (it may be self-signed, from an internal"
                 . " certificate authority, expired, or for another host name). Give the server a certificate from a public"
                 . " certificate authority, add its certificate authority to PHP's CA bundle (curl.cainfo / openssl.cafile),"
-                . " or tick \"" . self::SKIP_TLS_SETTING_NAME . "\"";
+                . " or tick \"" . self::SKIP_TLS_SETTING_NAME . "\"" . $this->redcapBundleAdvice();
         }
         if ($this->lastHttpStatus === 407) {
             return " - the proxy refused the request (HTTP 407): check the proxy settings in REDCap's Control Center";
@@ -1209,6 +1215,7 @@ EOD;
         $this->lastTlsFailure = false;
         $this->lastCaBundleFailure = false;
         $this->lastTlsAfterRedirect = false;
+        $this->lastRedcapBundleTried = false;
         $this->lastTimedOut = false;
         $this->lastHttpStatus = null;
         $this->lastErrorBody = null;
@@ -1390,8 +1397,8 @@ EOD;
             // send the Authorization header on to wherever one points)
             $http_array = array('method' => 'GET', 'header' => $headerText, 'timeout' => $timeout, 'follow_location' => 0);
             // If using a proxy
-            if (!sameHostUrl($fullUrl) && PROXY_HOSTNAME != '') {
-                $http_array['proxy'] = str_replace(array('http://', 'https://'), array('tcp://', 'tcp://'), PROXY_HOSTNAME);
+            if ($this->usesProxy($fullUrl)) {
+                $http_array['proxy'] = str_replace(array('http://', 'https://'), array('tcp://', 'tcp://'), $this->proxyHostname());
                 $http_array['request_fulluri'] = true;
                 if (PROXY_USERNAME_PASSWORD != '') {
                     $proxy_auth = "Proxy-Authorization: Basic " . base64_encode(PROXY_USERNAME_PASSWORD);
@@ -1469,10 +1476,33 @@ EOD;
     private function fallbackRequest(string $fullUrl, array $httpOptions, bool $skipTls): array
     {
         // (ignore_errors: a refusal's body comes back too, for its OAuth2 error)
-        [$content, $responseHeaders, $warnings] = $this->streamRequest($fullUrl, [
+        $context = [
             'http' => $httpOptions + ['ignore_errors' => true],
             'ssl' => ['verify_peer' => !$skipTls, 'verify_peer_name' => !$skipTls],
-        ]);
+        ];
+        $started = microtime(true);
+        [$content, $responseHeaders, $warnings] = $this->streamRequest($fullUrl, $context);
+        if ($content === false && !$skipTls && (FhirRequestPolicy::isCertificateWarning($warnings) || FhirRequestPolicy::isCaFileWarning($warnings))) {
+            // (as curl's: once more with REDCap's CA bundle - see withRedcapCaBundleRetry(); the
+            // fallback never follows a redirect, so the failure was on the first connection)
+            $bundle = $this->redcapCaBundle();
+            $timeLeft = FhirRequestPolicy::bundleRetryTimeLeft($bundle !== null, 0, $httpOptions['timeout'] ?? null,
+                microtime(true) - $started);
+            if ($bundle !== null && $timeLeft !== null) {
+                $this->lastRedcapBundleTried = true;
+                $context['ssl']['cafile'] = $bundle;
+                if (is_finite($timeLeft)) {
+                    $context['http']['timeout'] = $timeLeft;
+                }
+                $retry = $this->streamRequest($fullUrl, $context);
+                // (failed again without an answer: the first attempt's certificate failure is the one
+                // to report)
+                if ($retry[0] !== false || $retry[1] !== []) {
+                    [$content, $responseHeaders, $warnings] = $retry;
+                    $this->noteRedcapBundleUsed($fullUrl);
+                }
+            }
+        }
         $status = FhirRequestPolicy::responseStatus($responseHeaders);
         if ($status !== null && $status >= 400) {
             $this->lastHttpStatus = $status;
@@ -1481,10 +1511,15 @@ EOD;
             return [false, $responseHeaders];
         }
         if ($content === false) {
-            if (FhirRequestPolicy::isCertificateWarning($warnings)) {
+            if (FhirRequestPolicy::isCaFileWarning($warnings)) {
+                // (this server's setup, not the remote certificate - as curl's errno 77)
+                $this->lastCaBundleFailure = true;
+                error_log('FhirOntologyAutocompleteExternalModule: PHP\'s CA bundle could not be loaded for ' . $this->requestForLogging($fullUrl)
+                    . ' - check curl.cainfo / openssl.cafile in php.ini' . $this->redcapBundleAdvice());
+            } elseif (FhirRequestPolicy::isCertificateWarning($warnings)) {
                 $this->lastTlsFailure = true;
                 error_log('FhirOntologyAutocompleteExternalModule: the TLS certificate of ' . $this->requestForLogging($fullUrl)
-                    . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"');
+                    . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"' . $this->redcapBundleAdvice());
             }
         }
         return [$content, $responseHeaders];
@@ -1564,7 +1599,7 @@ EOD;
             // (this server's own setup, not the remote certificate: the fallback would use the same bundle)
             $this->lastCaBundleFailure = true;
             error_log('FhirOntologyAutocompleteExternalModule: PHP\'s CA bundle could not be loaded for ' . $this->requestForLogging($fullUrl)
-                . ' - check curl.cainfo / openssl.cafile in php.ini');
+                . ' - check curl.cainfo / openssl.cafile in php.ini' . $this->redcapBundleAdvice());
             return false;
         }
         if (FhirRequestPolicy::isCertificateError($errno)) {
@@ -1572,7 +1607,7 @@ EOD;
             $this->lastTlsFailure = true;
             $this->lastTlsAfterRedirect = $followRedirects && is_array($info) && (int) ($info['redirect_count'] ?? 0) > 0;
             error_log('FhirOntologyAutocompleteExternalModule: the TLS certificate of ' . $this->requestForLogging($fullUrl)
-                . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"');
+                . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"' . $this->redcapBundleAdvice());
             return false;
         }
         if ($followRedirects && is_array($info) && (int) ($info['redirect_count'] ?? 0) > 0) {
@@ -1607,6 +1642,21 @@ EOD;
         if (!function_exists('curl_init')) {
             return null;
         }
+        $attempt = function (?string $caFile, float $timeLeft) use ($fullUrl, $headers, $timeout, $followRedirects, $skipTls): array {
+            return $this->curlGetAttempt($fullUrl, $headers, $timeout, $followRedirects, $skipTls, $caFile, $timeLeft);
+        };
+        [$response, $info, $errno] = $this->withRedcapCaBundleRetry($fullUrl, $attempt, $timeout, $skipTls);
+        return $this->curlResult($fullUrl, $response, $info, $followRedirects, $errno);
+    }
+
+    /**
+     * One curl GET for curlGetWithTotalTimeout(): with $caFile (REDCap's CA bundle) on a retry,
+     * limited to $timeLeft seconds.
+     *
+     * @return array{0: mixed, 1: mixed, 2: int} curl_exec()'s answer, curl_getinfo(), curl_errno()
+     */
+    private function curlGetAttempt($fullUrl, $headers, $timeout, $followRedirects, bool $skipTls, ?string $caFile, float $timeLeft): array
+    {
         $curl = curl_init();
         $this->setCurlRedirectOptions($curl, $followRedirects);
         $this->setCurlTlsOptions($curl, $skipTls);
@@ -1614,9 +1664,13 @@ EOD;
         curl_setopt($curl, CURLOPT_URL, $fullUrl);
         curl_setopt($curl, CURLOPT_RETURNTRANSFER, 1);
         curl_setopt($curl, CURLOPT_HTTPGET, true);
-        if (!sameHostUrl($fullUrl)) {
-            curl_setopt($curl, CURLOPT_PROXY, PROXY_HOSTNAME);
+        if ($this->usesProxy($fullUrl)) {
+            curl_setopt($curl, CURLOPT_PROXY, $this->proxyHostname());
             curl_setopt($curl, CURLOPT_PROXYUSERPWD, PROXY_USERNAME_PASSWORD);
+        } else {
+            // (REDCap's rule says direct: an empty proxy, so libcurl doesn't take one from the
+            // http_proxy/https_proxy environment variables instead)
+            curl_setopt($curl, CURLOPT_PROXY, '');
         }
         curl_setopt($curl, CURLOPT_FRESH_CONNECT, 1);
         if (is_numeric($timeout)) {
@@ -1625,16 +1679,11 @@ EOD;
             // request, not just the connect phase.
             curl_setopt($curl, CURLOPT_TIMEOUT, $timeout);
         }
+        $this->setCurlRetryOptions($curl, $caFile, $timeLeft);
         if (!empty($headers) && is_array($headers)) {
             curl_setopt($curl, CURLOPT_HTTPHEADER, $headers);
         }
-        $response = curl_exec($curl);
-        $info = curl_getinfo($curl);
-        if (is_array($info)) {
-            // (a proxy's answer to an https CONNECT isn't the http_code, which stays 0)
-            $info['http_connectcode'] = (int) curl_getinfo($curl, CURLINFO_HTTP_CONNECTCODE);
-        }
-        return $this->curlResult($fullUrl, $response, $info, $followRedirects, curl_errno($curl));
+        return $this->runCurl($curl);
     }
 
     public function httpPost($fullUrl, $postData, $contentType, $headers, $baseOverride = null, $followRedirectsOverride = null)
@@ -1699,8 +1748,8 @@ EOD;
                 'follow_location' => 0
             );
             // If using a proxy
-            if (!sameHostUrl($fullUrl) && PROXY_HOSTNAME != '') {
-                $http_array['proxy'] = str_replace(array('http://', 'https://'), array('tcp://', 'tcp://'), PROXY_HOSTNAME);
+            if ($this->usesProxy($fullUrl)) {
+                $http_array['proxy'] = str_replace(array('http://', 'https://'), array('tcp://', 'tcp://'), $this->proxyHostname());
                 $http_array['request_fulluri'] = true;
                 if (PROXY_USERNAME_PASSWORD != '') {
                     $http_array['header'] .= "Proxy-Authorization: Basic " . base64_encode(PROXY_USERNAME_PASSWORD) . "\r\n";
@@ -1756,6 +1805,20 @@ EOD;
         if (!function_exists('curl_init')) {
             return null;
         }
+        $attempt = function (?string $caFile, float $timeLeft) use ($fullUrl, $postData, $contentType, $headers, $timeout, $followRedirects, $skipTls): array {
+            return $this->curlPostAttempt($fullUrl, $postData, $contentType, $headers, $timeout, $followRedirects, $skipTls, $caFile, $timeLeft);
+        };
+        [$response, $info, $errno] = $this->withRedcapCaBundleRetry($fullUrl, $attempt, $timeout, $skipTls);
+        return $this->curlResult($fullUrl, $response, $info, $followRedirects, $errno);
+    }
+
+    /**
+     * One curl POST for curlPostWithTotalTimeout(): see curlGetAttempt().
+     *
+     * @return array{0: mixed, 1: mixed, 2: int} curl_exec()'s answer, curl_getinfo(), curl_errno()
+     */
+    private function curlPostAttempt($fullUrl, $postData, $contentType, $headers, $timeout, $followRedirects, bool $skipTls, ?string $caFile, float $timeLeft): array
+    {
         if ($contentType == 'application/json') {
             $paramString = (is_array($postData)) ? json_encode($postData) : $postData;
         } elseif ($contentType == 'application/x-www-form-urlencoded') {
@@ -1772,15 +1835,20 @@ EOD;
         // (CURLOPT_POST, not a custom POST method, so libcurl can make a 303 a GET)
         curl_setopt($curl, CURLOPT_POST, true);
         curl_setopt($curl, CURLOPT_POSTFIELDS, $paramString);
-        if (!sameHostUrl($fullUrl)) {
-            curl_setopt($curl, CURLOPT_PROXY, PROXY_HOSTNAME);
+        if ($this->usesProxy($fullUrl)) {
+            curl_setopt($curl, CURLOPT_PROXY, $this->proxyHostname());
             curl_setopt($curl, CURLOPT_PROXYUSERPWD, PROXY_USERNAME_PASSWORD);
+        } else {
+            // (REDCap's rule says direct: an empty proxy, so libcurl doesn't take one from the
+            // http_proxy/https_proxy environment variables instead)
+            curl_setopt($curl, CURLOPT_PROXY, '');
         }
         curl_setopt($curl, CURLOPT_FRESH_CONNECT, 1);
         if (is_numeric($timeout)) {
             curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, $timeout);
             curl_setopt($curl, CURLOPT_TIMEOUT, $timeout);
         }
+        $this->setCurlRetryOptions($curl, $caFile, $timeLeft);
         $finalHeaders = ($contentType && $contentType !== 'application/x-www-form-urlencoded')
             ? ["Content-Type: $contentType", "Content-Length: " . strlen($paramString)]
             : [];
@@ -1790,13 +1858,158 @@ EOD;
         if (!empty($finalHeaders)) {
             curl_setopt($curl, CURLOPT_HTTPHEADER, $finalHeaders);
         }
+        return $this->runCurl($curl);
+    }
+
+    /**
+     * curl_exec() and what curlResult() needs from it.
+     *
+     * @param mixed $curl
+     * @return array{0: mixed, 1: mixed, 2: int} curl_exec()'s answer, curl_getinfo(), curl_errno()
+     */
+    private function runCurl($curl): array
+    {
         $response = curl_exec($curl);
         $info = curl_getinfo($curl);
         if (is_array($info)) {
             // (a proxy's answer to an https CONNECT isn't the http_code, which stays 0)
             $info['http_connectcode'] = (int) curl_getinfo($curl, CURLINFO_HTTP_CONNECTCODE);
         }
-        return $this->curlResult($fullUrl, $response, $info, $followRedirects, curl_errno($curl));
+        return [$response, $info, (int) curl_errno($curl)];
+    }
+
+    /**
+     * A retry's options: REDCap's CA bundle, and the time the first attempt left (the _MS options
+     * replace CONNECTTIMEOUT/TIMEOUT, set before this). Nothing on a first attempt.
+     *
+     * @param mixed $curl
+     */
+    private function setCurlRetryOptions($curl, ?string $caFile, float $timeLeft): void
+    {
+        if ($caFile === null) {
+            return;
+        }
+        curl_setopt($curl, CURLOPT_CAINFO, $caFile);
+        if (is_finite($timeLeft)) {
+            $ms = max(1, (int) ceil($timeLeft * 1000));
+            curl_setopt($curl, CURLOPT_CONNECTTIMEOUT_MS, $ms);
+            curl_setopt($curl, CURLOPT_TIMEOUT_MS, $ms);
+        }
+    }
+
+    /**
+     * Runs $attempt (one curl request) and, when the web server's CA store couldn't verify the
+     * certificate or couldn't be loaded, once more with REDCap's CA bundle - see
+     * FhirRequestPolicy::bundleRetryTimeLeft() for when. The store is tried first so a terminology
+     * server whose internal CA was added to it keeps working; REDCap's bundle is what core's own FHIR
+     * client trusts when the Control Center "CA certificates" setting says so.
+     *
+     * @param callable(?string, float): array{0: mixed, 1: mixed, 2: int} $attempt
+     * @return array{0: mixed, 1: mixed, 2: int}
+     */
+    private function withRedcapCaBundleRetry(string $fullUrl, callable $attempt, $timeout, bool $skipTls): array
+    {
+        $first = $attempt(null, INF);
+        [, $info, $errno] = $first;
+        $errnoFirst = $errno;
+        if ($skipTls || (!FhirRequestPolicy::isCertificateError($errno) && !FhirRequestPolicy::isCaBundleError($errno))) {
+            return $first;
+        }
+        $bundle = $this->redcapCaBundle();
+        $timeLeft = FhirRequestPolicy::bundleRetryTimeLeft($bundle !== null,
+            is_array($info) ? (int) ($info['redirect_count'] ?? 0) : 0, $timeout,
+            is_array($info) ? (float) ($info['total_time'] ?? 0) : 0.0);
+        if ($bundle === null || $timeLeft === null) {
+            return $first;
+        }
+        $this->lastRedcapBundleTried = true;
+        $second = $attempt($bundle, $timeLeft);
+        $secondInfo = is_array($second[1]) ? $second[1] : [];
+        // (the retry got past the certificate check REDCap's bundle was tried for: an answer, even an
+        // error status, or a redirect followed)
+        $verified = $second[2] === 0 || (int) ($secondInfo['http_code'] ?? 0) !== 0
+            || (int) ($secondInfo['redirect_count'] ?? 0) > 0;
+        if ($verified) {
+            $this->noteRedcapBundleUsed($fullUrl);
+            return $second;
+        }
+        if (FhirRequestPolicy::isCaBundleError($errnoFirst) && FhirRequestPolicy::isCertificateError($second[2])) {
+            // (PHP's store couldn't be loaded, and with REDCap's bundle the certificate itself was
+            // found untrusted: that is the failure to fix)
+            return $second;
+        }
+        // (failed again, no further: the first attempt's failure is the one to report - the retry's may
+        // be a timeout in what little time was left - and it isn't sent on to the fallback)
+        return $first;
+    }
+
+    /**
+     * REDCap's own CA bundle, if REDCap's Control Center "CA certificates" setting
+     * (override_system_bundle_ca) says to use it and the file is there; else null. (A seam for tests.)
+     */
+    protected function redcapCaBundle(): ?string
+    {
+        if (!class_exists('\System') || !method_exists('\System', 'getConfigVals') || !defined('APP_PATH_DOCROOT')) {
+            return null;
+        }
+        $config = \System::getConfigVals();
+        if (!is_array($config) || (string) ($config['override_system_bundle_ca'] ?? '0') !== '1') {
+            return null;
+        }
+        $path = APP_PATH_DOCROOT . 'Resources/misc/cacert.pem';
+        return is_readable($path) ? $path : null;
+    }
+
+    /**
+     * Logs, once a session for each host, that a certificate was verified only with REDCap's CA
+     * bundle: autocomplete sends many lookups, and each would say the same.
+     */
+    private function noteRedcapBundleUsed(string $fullUrl): void
+    {
+        $host = strtolower((string) parse_url($fullUrl, PHP_URL_HOST));
+        if (isset($_SESSION) && is_array($_SESSION)) {
+            if (!empty($_SESSION[self::REDCAP_BUNDLE_SESSION_KEY][$host])) {
+                return;
+            }
+            $_SESSION[self::REDCAP_BUNDLE_SESSION_KEY][$host] = true;
+        }
+        error_log('FhirOntologyAutocompleteExternalModule: the TLS certificate of ' . $this->requestForLogging($fullUrl)
+            . " was verified with REDCap's CA bundle (Control Center, CA certificates): the web server's own CA store"
+            . ' could not verify it');
+    }
+
+    /** The settings check's note, when REDCap's CA bundle was tried as well and failed too. */
+    private function redcapBundleAdvice(): string
+    {
+        return $this->lastRedcapBundleTried
+            ? ". REDCap's CA bundle (Control Center, CA certificates) was tried as well"
+            : '';
+    }
+
+    /**
+     * Whether a request goes through REDCap's proxy: core's own rule (shouldUseProxy(), REDCap
+     * 17.6+, which honours "Use the configured proxy for same-host requests?") where there is one,
+     * else the rule core's http_get() used before it: a proxy is set and the host isn't REDCap's.
+     */
+    private function usesProxy(string $fullUrl): bool
+    {
+        $coreRule = $this->coreProxyRule();
+        if ($coreRule !== null) {
+            return $this->proxyHostname() !== '' && (bool) $coreRule($fullUrl);
+        }
+        return !sameHostUrl($fullUrl) && $this->proxyHostname() !== '';
+    }
+
+    /** Core's shouldUseProxy(), if this REDCap has it. (A seam for tests.) */
+    protected function coreProxyRule(): ?callable
+    {
+        return function_exists('shouldUseProxy') ? 'shouldUseProxy' : null;
+    }
+
+    /** REDCap's proxy (PROXY_HOSTNAME), '' when none. (A seam for tests.) */
+    protected function proxyHostname(): string
+    {
+        return defined('PROXY_HOSTNAME') ? (string) PROXY_HOSTNAME : '';
     }
 
 
