@@ -161,7 +161,7 @@ namespace AEHRC\FhirOntologyAutocompleteExternalModule {
             'connect_timeout_ms' => $handle->options[CURLOPT_CONNECTTIMEOUT_MS] ?? null,
             'timeout_ms' => $handle->options[CURLOPT_TIMEOUT_MS] ?? null,
             'proxy' => $handle->options[CURLOPT_PROXY] ?? null,
-            'redir_protocols' => $handle->options[defined('CURLOPT_REDIR_PROTOCOLS_STR') ? CURLOPT_REDIR_PROTOCOLS_STR : CURLOPT_REDIR_PROTOCOLS] ?? null,
+            'redir_protocols' => $handle->options[CURLOPT_REDIR_PROTOCOLS] ?? null,
         ];
     }
 }

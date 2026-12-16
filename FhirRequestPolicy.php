@@ -293,7 +293,6 @@ class FhirRequestPolicy
      * also matches before a trailing newline.)
      *
      * @param mixed $value
-     * @psalm-taint-escape header
      */
     public static function bearerToken($value): ?string
     {
