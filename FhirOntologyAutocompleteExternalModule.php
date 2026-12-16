@@ -93,17 +93,17 @@ class FhirOntologyAutocompleteExternalModule extends AbstractExternalModule impl
     private const NOT_RESPONDING_MESSAGE = 'The terminology server is not responding. Please try again shortly.';
     private const SKIP_TLS_SETTING_NAME = 'Skip TLS certificate checks for the terminology server and token endpoint';
 
-    public function __construct()
-    {
-        parent::__construct();
-        // register with OntologyManager
-        $manager = \OntologyManager::getOntologyManager();
-        $manager->addProvider($this);
-    }
-
+    /**
+     * Makes this module's ontologies available to REDCap. Done here rather than in a constructor,
+     * which REDCap's module security scan rejects: REDCap calls this hook on every page of a project
+     * the module is enabled in, including the three that use ontology providers (the Online
+     * Designer, its field editor, and the auto-suggest lookup behind data entry and surveys, which
+     * is AJAX and fires no other hook). OntologyManager keys providers by service prefix, so a
+     * second call changes nothing.
+     */
     public function redcap_every_page_before_render($project_id)
     {
-        // don't need to do anything, just trigger the constructor so the provider is available.
+        \OntologyManager::getOntologyManager()->addProvider($this);
     }
 
 
@@ -1440,11 +1440,7 @@ EOD;
             curl_setopt($curl, CURLOPT_AUTOREFERER, true);
             curl_setopt($curl, CURLOPT_MAXREDIRS, 10);
             // (http and https only - not ftp, which libcurl would otherwise follow too)
-            if (defined('CURLOPT_REDIR_PROTOCOLS_STR')) {
-                curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS_STR, 'http,https');
-            } else {
-                curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-            }
+            curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
             if ($isPost) {
                 // (a POST stays a POST, body and all, on a 301 or 302, as browsers don't but a token request
                 // needs; on a 303 libcurl makes it a GET, as HTTP says; 307 and 308 keep it anyway)

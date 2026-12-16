@@ -110,7 +110,7 @@ namespace {
     {
         private static ?OntologyManager $instance = null;
 
-        /** @var list<object> */
+        /** @var array<string, object> keyed by service prefix, as the real one is */
         public array $providers = [];
 
         public static function getOntologyManager(): self
@@ -120,7 +120,7 @@ namespace {
 
         public function addProvider($provider): void
         {
-            $this->providers[] = $provider;
+            $this->providers[$provider->getServicePrefix()] = $provider;
         }
 
         /** Test-only: the real framework has no equivalent - this is a process-wide
